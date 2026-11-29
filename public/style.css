@@ -1557,13 +1557,8 @@ mark.anno-c-purple { color: var(--primary); background: none; }
 .pr-page-input { width: 48px; padding: 5px 6px; border: 1px solid var(--border); border-radius: 7px; text-align: center; font-size: 13px; font-weight: 600; background: var(--surface); color: var(--text); }
 .pr-page-total { font-size: 13px; color: var(--text-3); white-space: nowrap; }
 .pr-zoom-label { position: relative; font-size: 12.5px; font-weight: 600; color: var(--text-2); min-width: 40px; text-align: center; font-variant-numeric: tabular-nums; }
-/* 缩放的当前目标：调译文时数字前面加「译」、整组换主色并加下划线，
-   避免「按了没反应 / 数字怎么变了」的错觉（显示的始终是当前目标那一栏的百分比） */
-.pr-zoom-label[data-target="trans"] { color: var(--primary); }
-.pr-zoom-label[data-target="trans"]::after {
-  content: ''; position: absolute; left: 7px; right: 7px; bottom: 1px; height: 2px;
-  border-radius: 1px; background: currentColor; opacity: .75;
-}
+/* 原文与译文的百分比按钮外观完全一致（v3.2.3）：不再加「译」角标 / 主色下划线，
+   当前作用对象只在 title 提示里说明。 */
 .pr-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; row-gap: 6px; }
 .pr-colors { display: flex; gap: 5px; }
 /* 高亮色圆点：颜色由下面的语义变量给（**不写死 inline style**），
@@ -3549,6 +3544,42 @@ mark.anno-c-purple { color: var(--primary); background: none; }
 .home-cal .card-head { position: relative; }
 .cal-pop { top: 32px; right: 0; }
 .cal-pop p { margin: 7px 0 0; padding-top: 7px; border-top: 1px solid var(--border-soft); color: var(--text-3); font-size: 11px; line-height: 1.5; }
+
+/* 「导入」下拉：文件导入 / 订阅链接 / 管理订阅 */
+.cal-import-pop { width: 236px; padding: 6px; }
+.cal-pop-item {
+  display: flex; align-items: center; width: 100%; gap: 6px;
+  border: none; background: transparent; text-align: left; cursor: pointer;
+  padding: 8px 10px; border-radius: 6px; font: inherit; font-size: 12.5px; color: var(--text);
+}
+.cal-pop-item:hover { background: var(--row-hover); }
+.cal-pop-item em { margin-left: auto; font-style: normal; font-size: 11px; color: var(--text-3); background: var(--panel-2); border-radius: 9px; padding: 1px 7px; }
+.cal-pop-item em:empty { display: none; }
+.cal-import-pop p { margin: 4px 4px 2px; }
+
+/* 订阅日历弹窗 */
+.cal-sub-dialog { width: 580px; }
+.cal-sub-hint { margin: 0 0 14px; font-size: 12.5px; line-height: 1.65; color: var(--text-2); background: var(--panel-2); border-radius: 8px; padding: 10px 12px; }
+.cal-sub-form { display: grid; grid-template-columns: minmax(0, 1fr) 150px auto; gap: 10px; align-items: end; }
+.cal-sub-form .field { margin-bottom: 0; min-width: 0; }
+.cal-sub-form .tb-input, .cal-sub-form .tb-select { width: 100%; box-sizing: border-box; }
+.cal-sub-form .cal-sub-url { grid-column: 1 / -1; }
+.cal-sub-form #btnCalSubAdd { height: 34px; white-space: nowrap; }
+.cal-sub-list { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; }
+.cal-sub-empty { font-size: 12.5px; color: var(--text-3); padding: 14px 0; text-align: center; }
+.cal-sub-item { border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; background: var(--surface); }
+.cal-sub-item.is-off { opacity: .62; }
+.cal-sub-top { display: flex; align-items: center; gap: 8px; }
+.cal-sub-name { font-weight: 650; font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cal-sub-badge { font-size: 10.5px; border-radius: 8px; padding: 1px 6px; background: var(--primary-soft); color: var(--primary); flex-shrink: 0; }
+.cal-sub-badge.is-error { background: rgba(229, 72, 77, .12); color: var(--red); }
+.cal-sub-actions { margin-left: auto; display: flex; gap: 4px; flex-shrink: 0; }
+.cal-sub-act { border: 1px solid var(--border); background: var(--surface); color: var(--text-2); border-radius: 6px; font: inherit; font-size: 11.5px; padding: 2px 8px; cursor: pointer; }
+.cal-sub-act:hover { border-color: var(--primary); color: var(--primary); }
+.cal-sub-act.is-danger:hover { border-color: var(--red); color: var(--red); }
+.cal-sub-url-text { margin-top: 4px; font-size: 11.5px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cal-sub-meta { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 10px; font-size: 11.5px; color: var(--text-3); }
+.cal-sub-meta .is-error { color: var(--red); }
 
 @media (max-width: 1120px) {
   .markdown-view { grid-template-columns: 205px minmax(0, 1fr); }

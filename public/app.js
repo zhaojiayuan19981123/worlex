@@ -11691,18 +11691,20 @@
     refreshZoomLabel();
   }
 
-  /** 顶部百分比始终显示「当前会被缩放的那一栏」的值，并标出目标 */
+  /** 顶部百分比：显示的始终是「当前会被缩放的那一栏」的值，外观与原文完全一致 */
   function refreshZoomLabel() {
     const el = $('prZoomLabel');
     if (!el) return;
     const onTrans = cmp.on && cmp.zoomPane === 'trans';
     const z = onTrans ? transZoomValue() : pr.scale;
     const n = Math.round((Number(z) || 1) * 100);
-    el.textContent = (onTrans ? '译 ' : '') + n + '%';
-    el.dataset.target = onTrans ? 'trans' : 'pdf';
+    el.textContent = n + '%';
+    // v3.2.3：不再加「译」角标 / 主色下划线 —— 两栏的百分比按钮长得一样，
+    // 只是数字代表各自那一栏（作用目标仍可在悬停提示里看到）。
+    delete el.dataset.target;
     el.title = onTrans
-      ? `正在缩放译文（${n}%）；点一下原文区域可切回原文`
-      : `正在缩放原文（${n}%）；点一下译文区域可切到译文`;
+      ? `当前缩放译文（${n}%）；Ctrl + 滚轮或 ± 会作用在译文上，点一下原文区域可切回原文`
+      : `当前缩放原文（${n}%）；Ctrl + 滚轮或 ± 会作用在原文上，点一下译文区域可切到译文`;
     const seg = el.closest('.pr-seg');
     if (seg) seg.title = `缩放：当前作用于${onTrans ? '译文' : '原文'}（Ctrl + 滚轮同理）`;
   }
@@ -13573,6 +13575,7 @@
     milestone: { color: 'var(--primary-light)', label: '论文节点' },
     project: { color: '#0ea5a4', label: '项目' },
     imported: { color: '#5b6abf', label: '导入日历' },
+    subscribed: { color: '#3f7fd0', label: '订阅日历' },
     festival: { color: '#c2415d', label: '节日' },
     solarTerm: { color: '#27845f', label: '节气' },
   };
@@ -13615,7 +13618,8 @@
     for (const p of projects) if (p.status !== '已完成' && p.endDate) push(p.endDate, 'project', `项目节点：${clipTitle(p.name, 16)}`);
     for (const event of (calendarData.events || [])) {
       if (!event?.date || !event?.label) continue;
-      (map[event.date] = map[event.date] || []).push({ ...event, type: 'imported' });
+      const type = event.type === 'subscribed' ? 'subscribed' : 'imported';
+      (map[event.date] = map[event.date] || []).push({ ...event, type });
     }
     return map;
   }
@@ -13655,6 +13659,7 @@
         <span class="cal-num">${c.d}</span>${dateInfo.lunar ? `<span class="cal-lunar">${esc(dateInfo.lunar)}</span>` : ''}<span class="cal-dots">${dots}${more}</span>
       </div>`;
     }).join('');
+    renderCalSubCount();
     renderCalDayEvents();
   }
 
@@ -13666,6 +13671,106 @@
     box.innerHTML = head + (events.length
       ? events.map((e) => `<div class="cal-event"><i class="cal-dot" style="background:${CAL_TYPES[e.type]?.color || '#999'}"></i><span class="cal-event-label" title="${esc(e.label)}">${esc(e.label)}</span><span class="cal-tag" style="color:${CAL_TYPES[e.type]?.color}">${CAL_TYPES[e.type]?.label || ''}</span>${e.type === 'imported' && e.id ? `<button class="cal-event-del" data-cal-event-del="${e.id}" title="删除导入事件">✕</button>` : ''}</div>`).join('')
       : '<div class="pr-loading">这一天没有安排 </div>');
+  }
+
+  // ---------- 科研日历：订阅（自动更新） ----------
+  const CAL_SUB_INTERVAL_TEXT = { 6: '每 6 小时', 12: '每 12 小时', 24: '每天', 72: '每 3 天' };
+
+  function fmtCalTime(iso) {
+    const t = Date.parse(iso || '');
+    if (!t) return '';
+    const diff = Date.now() - t;
+    if (diff < 60 * 1000) return '刚刚';
+    if (diff < 3600 * 1000) return `${Math.max(1, Math.round(diff / 60000))} 分钟前`;
+    if (diff < 24 * 3600 * 1000) return `${Math.round(diff / 3600000)} 小时前`;
+    const d = new Date(t);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  function renderCalSubCount() {
+    const n = (calendarData.subscriptions || []).length;
+    const el = $('calSubCount');
+    if (el) el.textContent = n ? String(n) : '';
+  }
+
+  function renderCalSubList() {
+    const box = $('calSubList');
+    if (!box) return;
+    renderCalSubCount();
+    const subs = calendarData.subscriptions || [];
+    if (!subs.length) {
+      box.innerHTML = '<div class="cal-sub-empty">还没有订阅。粘贴一个 .ics 链接就能自动更新。</div>';
+      return;
+    }
+    box.innerHTML = subs.map((s) => {
+      const off = s.enabled === false;
+      const failed = !!s.lastError;
+      const badge = failed
+        ? '<span class="cal-sub-badge is-error">更新失败</span>'
+        : (off ? '<span class="cal-sub-badge">已暂停</span>' : '');
+      const meta = [`<span>${CAL_SUB_INTERVAL_TEXT[s.intervalHours] || `每 ${s.intervalHours || 12} 小时`}</span>`];
+      meta.push(s.lastSyncAt ? `<span>上次更新 ${fmtCalTime(s.lastSyncAt)}</span>` : '<span>尚未更新成功</span>');
+      if (s.lastResult && s.lastResult.added) meta.push(`<span>${s.lastResult.added} 项</span>`);
+      if (failed) meta.push(`<span class="is-error">${esc(clipTitle(s.lastError, 48))}</span>`);
+      return `<div class="cal-sub-item${off ? ' is-off' : ''}">
+        <div class="cal-sub-top">
+          <span class="cal-sub-name" title="${esc(s.name)}">${esc(s.name)}</span>${badge}
+          <span class="cal-sub-actions">
+            <button class="cal-sub-act" data-sub-act="sync" data-sub-id="${esc(s.id)}">立即更新</button>
+            <button class="cal-sub-act" data-sub-act="toggle" data-sub-id="${esc(s.id)}">${off ? '启用' : '暂停'}</button>
+            <button class="cal-sub-act is-danger" data-sub-act="del" data-sub-id="${esc(s.id)}">取消</button>
+          </span>
+        </div>
+        <div class="cal-sub-url-text" title="${esc(s.url)}">${esc(s.url)}</div>
+        <div class="cal-sub-meta">${meta.join('')}</div>
+      </div>`;
+    }).join('');
+  }
+
+  function openCalSubModal() {
+    renderCalSubList();
+    $('calSubUrl').value = '';
+    $('calSubName').value = '';
+    $('calSubInterval').value = '12';
+    $('calSubModal').classList.remove('hidden');
+    setTimeout(() => $('calSubUrl')?.focus(), 30);
+  }
+
+  function closeCalSubModal() {
+    $('calSubModal').classList.add('hidden');
+  }
+
+  async function addCalendarSubscription() {
+    const btn = $('btnCalSubAdd');
+    const url = $('calSubUrl').value.trim();
+    if (!url) { toast('请填写日历订阅地址', 'error'); $('calSubUrl').focus(); return; }
+    const label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '同步中…';
+    try {
+      const result = await api('/api/calendar/subscriptions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url,
+          name: $('calSubName').value.trim(),
+          intervalHours: Number($('calSubInterval').value) || 12,
+        }),
+      });
+      calendarData = result.calendar;
+      $('calSubUrl').value = '';
+      $('calSubName').value = '';
+      renderCalendar();
+      renderCalSubList();
+      toast(`已订阅，导入 ${result.added} 项${result.skipped ? `，跳过 ${result.skipped} 项重复` : ''}`, 'success');
+    } catch (err) {
+      // 订阅可能已经建好、只是这次没拉到（断网 / 地址失效）：取回最新状态，列表里能看到失败原因
+      try { calendarData = await api('/api/calendar'); renderCalendar(); renderCalSubList(); } catch (_) { /* 忽略 */ }
+      toast('订阅失败：' + err.message, 'error');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = label;
+    }
   }
 
   // ---------- 项目管理 ----------
@@ -16183,10 +16288,29 @@ a { color: #176b87; }
         toast('保存历法设置失败：' + err.message, 'error');
       }
     });
-    document.addEventListener('click', () => $('calOptionsPop').classList.add('hidden'));
-    $('calImport').addEventListener('click', () => {
-      $('calIcsInput').value = '';
-      $('calIcsInput').click();
+    document.addEventListener('click', () => {
+      $('calOptionsPop').classList.add('hidden');
+      $('calImportPop')?.classList.add('hidden');
+    });
+    // 「导入」= 文件导入 / 订阅链接 / 管理订阅 三选一
+    $('calImport').addEventListener('click', (e) => {
+      e.stopPropagation();
+      $('calOptionsPop').classList.add('hidden');
+      const pop = $('calImportPop');
+      renderCalSubCount();
+      pop.classList.toggle('hidden');
+    });
+    $('calImportPop').addEventListener('click', (e) => {
+      e.stopPropagation();
+      const item = e.target.closest('[data-cal-action]');
+      if (!item) return;
+      $('calImportPop').classList.add('hidden');
+      if (item.dataset.calAction === 'file') {
+        $('calIcsInput').value = '';
+        $('calIcsInput').click();
+      } else {
+        openCalSubModal();
+      }
     });
     $('calIcsInput').addEventListener('change', async (e) => {
       const file = e.target.files?.[0];
@@ -16200,7 +16324,11 @@ a { color: #176b87; }
         });
         calendarData = result.calendar;
         renderCalendar();
-        toast(`已导入 ${result.added} 项${result.skipped ? `，跳过 ${result.skipped} 项重复事件` : ''}`, 'success');
+        const extra = [
+          result.replaced ? `替换该文件上次的 ${result.replaced} 项` : '',
+          result.skipped ? `跳过 ${result.skipped} 项重复（含内置节气 / 节日）` : '',
+        ].filter(Boolean).join('，');
+        toast(`已导入 ${result.added} 项${extra ? '，' + extra : ''}`, 'success');
       } catch (err) { toast('导入日历失败：' + err.message, 'error'); }
     });
     $('calDayEvents').addEventListener('click', async (e) => {
@@ -16212,6 +16340,65 @@ a { color: #176b87; }
         toast('日历事件已删除', 'success');
       } catch (err) { toast(err.message, 'error'); }
     });
+
+    // ---- 订阅日历弹窗 ----
+    $('btnCalSubClose').addEventListener('click', closeCalSubModal);
+    $('calSubMask').addEventListener('click', closeCalSubModal);
+    $('btnCalSubAdd').addEventListener('click', addCalendarSubscription);
+    $('calSubUrl').addEventListener('keydown', (e) => { if (e.key === 'Enter') addCalendarSubscription(); });
+    $('calSubList').addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-sub-act]');
+      if (!btn) return;
+      const id = btn.dataset.subId;
+      const item = (calendarData.subscriptions || []).find((s) => s.id === id);
+      if (!item) return;
+      try {
+        if (btn.dataset.subAct === 'sync') {
+          btn.disabled = true;
+          btn.textContent = '更新中…';
+          const result = await api(`/api/calendar/subscriptions/${encodeURIComponent(id)}/sync`, { method: 'POST' });
+          calendarData = result.calendar;
+          renderCalendar();
+          renderCalSubList();
+          toast(result.ok ? `已更新「${item.name}」：${result.added} 项` : `更新失败：${result.error || '未知原因'}`, result.ok ? 'success' : 'error');
+        } else if (btn.dataset.subAct === 'toggle') {
+          calendarData = await api(`/api/calendar/subscriptions/${encodeURIComponent(id)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: item.enabled === false }),
+          });
+          renderCalendar();
+          renderCalSubList();
+        } else if (btn.dataset.subAct === 'del') {
+          if (!confirm(`取消订阅「${item.name}」？该订阅带进来的事件会一并移除。`)) return;
+          calendarData = await api(`/api/calendar/subscriptions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+          renderCalendar();
+          renderCalSubList();
+          toast('已取消订阅', 'success');
+        }
+      } catch (err) { toast(err.message, 'error'); }
+    });
+
+    // 订阅是服务端在后台刷新的：前端每隔一段时间取一次最新结果，
+    // 只有「事件数 / 某个订阅的同步时间」变了才重绘，避免无谓闪烁。
+    const calendarSignature = (data) => [
+      (data.events || []).length,
+      (data.subscriptions || []).map((s) => `${s.id}:${s.lastSyncAt || ''}:${s.lastError ? 1 : 0}`).join('|'),
+    ].join('#');
+    let calSyncTimer = null;
+    const refreshCalendarQuietly = async () => {
+      if (document.hidden) return;
+      try {
+        const next = await api('/api/calendar');
+        if (calendarSignature(next) === calendarSignature(calendarData)) { calendarData = next; return; }
+        calendarData = next;
+        renderCalendar();
+        if (!$('calSubModal')?.classList.contains('hidden')) renderCalSubList();
+      } catch (_) { /* 离线时静默失败，下次再试 */ }
+    };
+    clearInterval(calSyncTimer);
+    calSyncTimer = setInterval(refreshCalendarQuietly, 10 * 60 * 1000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshCalendarQuietly(); });
 
     $('btnChatAttach').addEventListener('click', () => $('chatPdfInput').click());
     $('btnChatMore')?.addEventListener('click', () => {

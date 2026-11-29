@@ -1,3 +1,74 @@
+## v3.2.3：两栏缩放按钮外观一致 + 日历去重与订阅自动更新（2026-11-30）
+
+### 需求
+1. 「这里译文和原文都是一样的外观，不要有『译』字」
+2. 「日历内容，我导入新的 ics 文件怎么重叠了呢」
+3. 「能不能设置，不用 ics 导入，自动更新」
+
+### 一、去掉「译」角标
+
+v3.2.2 为了提示「当前调的是译文」，在百分比前加「译」、整组换主色、加下划线。
+反馈是两栏控件应当完全一致，这个提示反而是噪音。改动：
+
+- `refreshZoomLabel()` 只写 `n + '%'`，删掉 `el.dataset.target = 'trans'`；
+- 删掉 `.pr-zoom-label[data-target="trans"]` 的主色与下划线样式（`style.css`）；
+- 作用对象只留在 `title` 里：「当前缩放译文（110%）；Ctrl + 滚轮或 ± 会作用在译文上…」。
+- `cmp.zoomPane` 的判定逻辑一行没动，只是不再外露视觉标记。
+
+### 二、为什么「导入新的 ics 就重叠」
+
+复现：导入一份含节气的 ICS 后，2026-12-07 出现两条「大雪」——一条蓝色（导入）、
+一条绿色（内置）。前者来自文件，后者是 `lunar-javascript` 当天算出来的 `getJieQi()`。
+旧代码只按 `date + label` 在**已有导入项之间**判重，完全不知道「内置历法也会显示什么」。
+
+改法（`src/calendarIcs.js`）：
+
+```js
+builtInCalendarLabels(dateKey)      // 节气 + 公历节日 + 农历节日
+normalizeEventLabel(label)          // 去空白 / 标点 / 结尾「节」，比较用
+duplicatesBuiltIn(event)            // 与内置同名 → 视为重复
+dedupeCalendarEventsWithStats(...)  // 同日同标题只留一条 + 丢掉与内置重名的
+```
+
+- **内置优先**：重名的导入项直接丢（内置的永远最新、也不占存储），回执里计为 `skipped`；
+- 归一化后比较，所以「元旦」与「元旦节」「元旦 节」算同一条；
+- `GET /api/calendar` 返回前也过一遍去重，**老数据不用重新导入**就不会再叠；
+- 文件导入改为「同源替换」：`source === sourceName` 的旧事件先整体移除再写入新的，
+  同一份文件重复导入是更新而不是累加；换文件名但内容相同，靠归一化判重兜住。
+
+### 三、订阅日历（自动更新）
+
+数据（`calendar.json`）新增 `subscriptions: []`，每条：
+`{ id, name, url, intervalHours, enabled, createdAt, lastSyncAt, lastAttemptAt, lastError, lastResult }`；
+订阅产生的事件带 `type: 'subscribed'` + `subscriptionId`，便于整源替换与级联删除。
+
+| 端点 | 作用 |
+| --- | --- |
+| `POST /api/calendar/subscriptions` | 建订阅并立刻拉一次（失败也保留，返回 400 + 错误） |
+| `PATCH /api/calendar/subscriptions/:id` | 启用 / 暂停、改名、改频率、改地址（改地址会重新拉） |
+| `DELETE /api/calendar/subscriptions/:id` | 取消订阅并连带删除它的事件 |
+| `POST /api/calendar/subscriptions/:id/sync` | 立即更新 |
+| `POST /api/calendar/subscriptions/sync` | 全部强制刷新 |
+
+- 拉取走 `proxiedFetch`，与 AI 请求同一套「直连优先、网络层错误再走本机代理」策略；
+  25 秒超时、12MB 上限，只接受 http(s)（`webcal://` 自动换 https，`file:` 之类直接拒绝）。
+- **整源替换**：`others = events.filter(e => e.subscriptionId !== id)`，再用新解析结果合并去重，
+  所以刷新 N 次事件数也不会增长。
+- 定时：`startServer` 里 `startCalendarScheduler()`，每 10 分钟检查一次 `isSubscriptionDue()`，
+  启动后 8 秒先跑一轮；定时器 `unref()`，单测走 `createApp()` 完全不受影响。
+- 失败重试节流：记录 `lastAttemptAt`，有 `lastError` 时最早 30 分钟后再试，避免每轮都打失败地址。
+- 前端：`导入` 变成小菜单（文件 / 订阅 / 管理），订阅弹窗含列表（立即更新 / 暂停 / 取消 + 失败原因）；
+  另有 10 分钟一次（以及 `visibilitychange` 时）的静默刷新，签名（事件数 + 各订阅同步时间）变了才重绘。
+
+### 四、验证
+
+- 新增 `test/calendar-subscription.test.mjs`（10 条）：解析（全天 / TZID / UTC / 折行）、日期解析、
+  标题归一化、去重（含内置节气）、订阅地址校验、到期与失败重试、同文件重复导入、订阅整源替换、
+  失败保留订阅、关掉节气显示后同名条目保留。
+- 全量 1074 条测试通过（既有 `v312-features` / `v321-reading` / `journal-favorites` 的 24 条回归在内）。
+- 浏览器实测：11-22 由 3 个点 → 1 个点，当天列表只剩「小雪 · 节气」；订阅本地 ICS 提示
+  「已订阅，导入 1 项，跳过 1 项重复」。
+
 ## v3.2.2：原文 / 译文缩放彻底分开 + 文本重排整版缩放（2026-11-30）
 
 ### 需求

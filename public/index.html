@@ -293,7 +293,7 @@
               <b><svg class="ico" aria-hidden="true"><use href="#i-calendar"/></svg>科研日历</b>
               <div class="cal-nav">
                 <button class="cal-nav-btn" id="calOptions" title="历法显示设置">历法</button>
-                <button class="cal-nav-btn" id="calImport" title="导入 ICS 日历">导入</button>
+                <button class="cal-nav-btn" id="calImport" title="导入 ICS 文件 / 订阅日历链接">导入</button>
                 <button class="cal-nav-btn" id="calPrev" title="上个月">‹</button>
                 <b id="calTitle">2026年9月</b>
                 <button class="cal-nav-btn" id="calNext" title="下个月">›</button>
@@ -303,7 +303,13 @@
                 <label><input type="checkbox" data-cal-pref="lunar" /> 显示农历日期</label>
                 <label><input type="checkbox" data-cal-pref="solarTerms" /> 显示二十四节气</label>
                 <label><input type="checkbox" data-cal-pref="festivals" /> 显示传统与公历节日</label>
-                <p>节日不代表法定放假或调休安排；年度安排请导入权威 ICS 日历。</p>
+                <p>节日不代表法定放假或调休安排；年度安排请导入或订阅权威 ICS 日历。</p>
+              </div>
+              <div id="calImportPop" class="cal-pop cal-import-pop hidden">
+                <button class="cal-pop-item" data-cal-action="file">从文件导入 ICS…</button>
+                <button class="cal-pop-item" data-cal-action="subscribe">订阅日历链接（自动更新）…</button>
+                <button class="cal-pop-item" data-cal-action="manage">管理订阅<em id="calSubCount"></em></button>
+                <p>订阅一次就会按设定频率自动拉取，不用再反复导入文件。</p>
               </div>
             </div>
             <div class="cal-week">
@@ -921,6 +927,31 @@
         <button id="btnProjDelete" class="btn" style="color:var(--red);margin-right:auto"><svg class="ico ico-sm" aria-hidden="true"><use href="#i-trash"/></svg>删除项目</button>
         <button id="btnProjSave" class="btn btn-primary">保存</button>
         <button id="btnProjCancel" class="btn">取消</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 订阅日历（自动更新） -->
+  <div id="calSubModal" class="modal hidden">
+    <div class="modal-mask" id="calSubMask"></div>
+    <div class="modal-dialog cal-sub-dialog">
+      <div class="modal-head"><h3>订阅日历（自动更新）</h3><button class="modal-close" id="btnCalSubClose"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button></div>
+      <div class="modal-body">
+        <p class="cal-sub-hint">把日历的 <b>.ics 订阅地址</b>填进来，就能按设定频率自动拉取最新内容，不必再反复导入文件。Google / Outlook / 飞书 / 钉钉 / 工作日历都能导出这种「公开订阅地址」。</p>
+        <div class="cal-sub-form">
+          <label class="field cal-sub-url"><span>订阅地址</span><input id="calSubUrl" class="tb-input" placeholder="https://example.com/holidays.ics（webcal:// 也可以）" /></label>
+          <label class="field"><span>名称（可选）</span><input id="calSubName" class="tb-input" placeholder="留空自动识别" /></label>
+          <label class="field"><span>自动更新</span>
+            <select id="calSubInterval" class="tb-select">
+              <option value="6">每 6 小时</option>
+              <option value="12" selected>每 12 小时</option>
+              <option value="24">每天</option>
+              <option value="72">每 3 天</option>
+            </select>
+          </label>
+          <button id="btnCalSubAdd" class="btn btn-primary">添加并同步</button>
+        </div>
+        <div id="calSubList" class="cal-sub-list"></div>
       </div>
     </div>
   </div>

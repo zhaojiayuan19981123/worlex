@@ -56,6 +56,12 @@ import * as modelRouter from './src/modelRouter.js';
 import { readFirstPayload } from './src/streamProbe.js';
 import * as outboundProxy from './src/outboundProxy.js';
 import { proxiedFetch, probeProxy } from './src/proxiedFetch.js';
+// v3.2.3 科研日历：ICS 解析 / 与内置历法去重 / 订阅地址自动更新
+import {
+  parseIcsEvents, dedupeCalendarEvents, dedupeCalendarEventsWithStats,
+  normalizeSubscriptionUrl, guessSubscriptionName, normalizeIntervalHours, isSubscriptionDue,
+  MAX_ICS_BYTES,
+} from './src/calendarIcs.js';
 import * as localGateway from './src/localGateway.js';
 import { ALL_JOURNALS, JOURNAL_SETS, JOURNAL_PRESETS, catalogFor, createTopJournalState, syncJournals, checkInAndCreateDelivery, deliveryArticles, recentArticles, historyArticles, deliveredArticleIds, setArticleFavorite, removeFavorites, removeHistoryArticles, calendarSummary, markArticleOpened } from './src/topJournals.js';
 // v2.2.0 SI 征稿追踪：ABS 期刊每日抓取、easyScholar 等级、一键翻译、知识图谱推荐与领域热点
@@ -4114,36 +4120,182 @@ export function createApp({
     } catch (e) { res.status(500).json({ error: 'PDF 导出失败：' + e.message }); }
   });
 
-  // ---------- 科研日历：用户事件与历法显示设置 ----------
-  app.get('/api/calendar', (_req, res) => res.json(store.getCalendar()));
+  // ---------- 科研日历：用户事件、历法显示设置、订阅（自动更新） ----------
+  // 设计要点：
+  //   1) 读出来的事件都要过一遍去重：同一天同标题只留一条；与内置节气/节日同名的
+  //      导入项直接丢掉 —— 否则「大雪」会在格子里出现两个点（v3.2.2 的反馈）。
+  //   2) 订阅（URL）按「整源替换」刷新：每次拉回来的都替换掉这个订阅上一轮的全部事件，
+  //      所以反复刷新也不会越堆越多；文件导入同理，同一个文件名视为同源。
+  const calendarSyncBusy = new Set();
+  let calendarTimer = null;
+
+  function calendarDedupeOptions(prefs) {
+    // 用户关掉「节气 / 节日」显示时，导入的同名条目就不再算重复，否则会两边都看不到
+    return {
+      solarTerms: prefs?.solarTerms !== false,
+      festivals: prefs?.festivals !== false,
+    };
+  }
+
+  function calendarPayload(value = store.getCalendar()) {
+    return {
+      events: dedupeCalendarEvents(value.events || [], calendarDedupeOptions(value.preferences)),
+      subscriptions: (value.subscriptions || []).map((s) => ({ ...s })),
+      preferences: value.preferences,
+      syncing: calendarSyncBusy.size > 0,
+    };
+  }
+
+  /** 拉 ICS 文本：直连优先，网络层错误时自动改走本机代理（与 AI 请求同一套策略） */
+  async function fetchIcsText(url) {
+    const config = currentProxyConfig();
+    const proxyUrl = outboundProxy.proxyForRequest(config, proxyState);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25000);
+    const run = (px) => proxiedFetch(url, {
+      headers: { Accept: 'text/calendar, text/plain;q=0.9, */*;q=0.8', 'User-Agent': 'worlex-calendar/1.0' },
+      signal: controller.signal,
+    }, { proxyUrl: px });
+    try {
+      let response;
+      try {
+        response = await run(proxyUrl || '');
+      } catch (e) {
+        if (controller.signal.aborted) throw new Error('拉取超时（25 秒）');
+        if (!outboundProxy.shouldRetryWithProxy(e, config)) throw e;
+        let detected = proxyState.detectedUrl;
+        if (!detected) {
+          try { detected = (await ensureProxyDetected({ force: true })).url; } catch (_) { detected = ''; }
+        }
+        if (!detected) throw e;
+        response = await run(detected);
+      }
+      if (!response.ok) throw new Error(`订阅地址返回 ${response.status}${response.statusText ? ' ' + response.statusText : ''}`);
+      const buffer = Buffer.from(await response.arrayBuffer());
+      if (buffer.length > MAX_ICS_BYTES) throw new Error('ICS 文件超过 12MB');
+      return buffer.toString('utf8');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** 用一份 ICS 文本重建某个订阅的全部事件，返回回执 */
+  async function syncCalendarSubscription(id) {
+    if (calendarSyncBusy.has(id)) return { ok: false, error: '这个订阅正在更新中' };
+    calendarSyncBusy.add(id);
+    const attemptedAt = new Date().toISOString();
+    try {
+      const value = store.getCalendar();
+      const sub = (value.subscriptions || []).find((s) => s.id === id);
+      if (!sub) return { ok: false, error: '订阅不存在' };
+      const text = await fetchIcsText(sub.url);
+      const parsed = parseIcsEvents(text);
+      if (!parsed.length) throw new Error('该地址里没有识别到带日期的事件（可能不是 ICS 订阅地址）');
+      const incoming = parsed.map((p) => ({
+        id: store.newId(),
+        date: p.date,
+        label: p.label,
+        type: 'subscribed',
+        subscriptionId: sub.id,
+        source: sub.name || '订阅日历',
+        createdAt: attemptedAt,
+      }));
+      const incomingIds = new Set(incoming.map((e) => e.id));
+      const others = (value.events || []).filter((e) => e.subscriptionId !== id);
+      const previous = (value.events || []).filter((e) => e.subscriptionId === id).length;
+      const { events: merged } = dedupeCalendarEventsWithStats([...others, ...incoming], calendarDedupeOptions(value.preferences));
+      const kept = merged.filter((e) => incomingIds.has(e.id)).length;
+      const result = {
+        added: kept,
+        removed: previous,
+        skipped: incoming.length - kept,
+        at: attemptedAt,
+      };
+      value.events = merged;
+      sub.lastAttemptAt = attemptedAt;
+      sub.lastSyncAt = attemptedAt;
+      sub.lastError = '';
+      sub.lastResult = result;
+      store.saveCalendar(value);
+      return { ok: true, ...result };
+    } catch (e) {
+      const message = String(e?.message || '更新失败').slice(0, 300);
+      try {
+        const value = store.getCalendar();
+        const sub = (value.subscriptions || []).find((s) => s.id === id);
+        if (sub) {
+          sub.lastAttemptAt = attemptedAt;
+          sub.lastError = message;
+          store.saveCalendar(value);
+        }
+      } catch (_) { /* 写盘失败就不再覆盖原始错误 */ }
+      return { ok: false, error: message };
+    } finally {
+      calendarSyncBusy.delete(id);
+    }
+  }
+
+  /** 把到期的订阅挨个刷一遍（串行，别同时打一堆外网） */
+  async function syncDueCalendarSubscriptions({ force = false } = {}) {
+    let value;
+    try { value = store.getCalendar(); } catch (_) { return; }
+    const due = (value.subscriptions || []).filter((s) => force || isSubscriptionDue(s));
+    for (const sub of due) {
+      try { await syncCalendarSubscription(sub.id); } catch (_) { /* 单个失败不影响其它 */ }
+    }
+  }
+
+  /** 由 startServer 调用；createApp 里不自动开，单测不会被定时器拖住 */
+  function startCalendarScheduler({ intervalMs = 10 * 60 * 1000 } = {}) {
+    if (calendarTimer) clearInterval(calendarTimer);
+    const tick = () => { syncDueCalendarSubscriptions().catch(() => {}); };
+    setTimeout(tick, 8000).unref?.();
+    calendarTimer = setInterval(tick, intervalMs);
+    calendarTimer.unref?.();
+    return () => { if (calendarTimer) clearInterval(calendarTimer); calendarTimer = null; };
+  }
+
+  app.get('/api/calendar', (_req, res) => {
+    res.json(calendarPayload());
+    // 打开日历顺手把已过期的订阅排进后台，不阻塞这次响应
+    setTimeout(() => { syncDueCalendarSubscriptions().catch(() => {}); }, 0).unref?.();
+  });
 
   app.patch('/api/calendar/preferences', (req, res) => {
     const value = store.getCalendar();
     for (const key of ['lunar', 'solarTerms', 'festivals']) {
       if (key in (req.body || {})) value.preferences[key] = !!req.body[key];
     }
-    res.json(store.saveCalendar(value));
+    res.json(calendarPayload(store.saveCalendar(value)));
   });
 
   app.post('/api/calendar/import', (req, res) => {
     const raw = String(req.body?.ics || '');
     if (!raw.trim()) return res.status(400).json({ error: '请选择有效的 ICS 日历文件' });
-    const blocks = raw.replace(/\r?\n[ \t]/g, '').match(/BEGIN:VEVENT[\s\S]*?END:VEVENT/g) || [];
-    const parsed = [];
-    const unescapeIcs = (s) => String(s || '').replace(/\\n/gi, ' ').replace(/\\,/g, ',').replace(/\\;/g, ';').replace(/\\\\/g, '\\').trim();
-    for (const block of blocks.slice(0, 3000)) {
-      const dt = /(?:^|\n)DTSTART(?:;[^:]*)?:(\d{4})(\d{2})(\d{2})/i.exec(block);
-      const sm = /(?:^|\n)SUMMARY(?:;[^:]*)?:(.*)/i.exec(block);
-      if (!dt || !sm) continue;
-      parsed.push({ id: store.newId(), date: `${dt[1]}-${dt[2]}-${dt[3]}`, label: unescapeIcs(sm[1]).slice(0, 200) || '日历事件', type: 'imported', source: String(req.body?.sourceName || 'ICS 导入').slice(0, 260), createdAt: new Date().toISOString() });
-    }
+    if (Buffer.byteLength(raw, 'utf8') > MAX_ICS_BYTES) return res.status(400).json({ error: 'ICS 文件超过 12MB' });
+    const parsed = parseIcsEvents(raw);
     if (!parsed.length) return res.status(400).json({ error: '未在该 ICS 文件中识别到带日期的事件' });
+    const sourceName = String(req.body?.sourceName || 'ICS 导入').slice(0, 260);
     const value = store.getCalendar();
-    const seen = new Set(value.events.map((e) => `${e.date}\n${e.label}`));
-    const added = parsed.filter((e) => !seen.has(`${e.date}\n${e.label}`));
-    value.events.push(...added);
+    // 同一个文件再导一次 = 更新这份来源，而不是又叠一层
+    const others = value.events.filter((e) => !(e.type === 'imported' && e.source === sourceName));
+    const previous = value.events.length - others.length;
+    const createdAt = new Date().toISOString();
+    const incoming = parsed.map((p) => ({
+      id: store.newId(), date: p.date, label: p.label, type: 'imported',
+      source: sourceName, createdAt,
+    }));
+    const incomingIds = new Set(incoming.map((e) => e.id));
+    const { events: merged } = dedupeCalendarEventsWithStats([...others, ...incoming], calendarDedupeOptions(value.preferences));
+    const kept = merged.filter((e) => incomingIds.has(e.id)).length;
+    value.events = merged;
     store.saveCalendar(value);
-    res.json({ added: added.length, skipped: parsed.length - added.length, calendar: value });
+    res.json({
+      added: kept,
+      replaced: previous,
+      skipped: incoming.length - kept,
+      calendar: calendarPayload(value),
+    });
   });
 
   app.delete('/api/calendar/events/:id', (req, res) => {
@@ -4151,7 +4303,74 @@ export function createApp({
     const before = value.events.length;
     value.events = value.events.filter((event) => event.id !== req.params.id);
     if (value.events.length === before) return res.status(404).json({ error: '日历事件不存在' });
-    res.json(store.saveCalendar(value));
+    res.json(calendarPayload(store.saveCalendar(value)));
+  });
+
+  // ---- 订阅日历（自动更新） ----
+  app.post('/api/calendar/subscriptions', async (req, res) => {
+    const url = normalizeSubscriptionUrl(req.body?.url);
+    if (!url) return res.status(400).json({ error: '请填写有效的 http(s) 日历订阅地址' });
+    const value = store.getCalendar();
+    if ((value.subscriptions || []).some((s) => s.url === url)) {
+      return res.status(409).json({ error: '这个地址已经订阅过了' });
+    }
+    const name = String(req.body?.name || '').trim().slice(0, 60) || guessSubscriptionName(url);
+    const sub = {
+      id: store.newId(),
+      name,
+      url,
+      intervalHours: normalizeIntervalHours(req.body?.intervalHours),
+      enabled: true,
+      createdAt: new Date().toISOString(),
+      lastSyncAt: '',
+      lastAttemptAt: '',
+      lastError: '',
+      lastResult: null,
+    };
+    value.subscriptions.push(sub);
+    store.saveCalendar(value);
+    const result = await syncCalendarSubscription(sub.id);
+    if (!result.ok) {
+      return res.status(400).json({ error: result.error || '拉取失败', calendar: calendarPayload(store.getCalendar()) });
+    }
+    res.json({ ...result, calendar: calendarPayload(store.getCalendar()) });
+  });
+
+  app.patch('/api/calendar/subscriptions/:id', async (req, res) => {
+    const value = store.getCalendar();
+    const sub = (value.subscriptions || []).find((s) => s.id === req.params.id);
+    if (!sub) return res.status(404).json({ error: '订阅不存在' });
+    let urlChanged = false;
+    if ('enabled' in (req.body || {})) sub.enabled = !!req.body.enabled;
+    if ('name' in (req.body || {})) sub.name = String(req.body.name || '').trim().slice(0, 60) || sub.name;
+    if ('intervalHours' in (req.body || {})) sub.intervalHours = normalizeIntervalHours(req.body.intervalHours);
+    if ('url' in (req.body || {})) {
+      const url = normalizeSubscriptionUrl(req.body.url);
+      if (!url) return res.status(400).json({ error: '请填写有效的 http(s) 日历订阅地址' });
+      if (url !== sub.url) { sub.url = url; sub.lastSyncAt = ''; sub.lastError = ''; urlChanged = true; }
+    }
+    store.saveCalendar(value);
+    if (urlChanged) await syncCalendarSubscription(sub.id);
+    res.json(calendarPayload(store.getCalendar()));
+  });
+
+  app.delete('/api/calendar/subscriptions/:id', (req, res) => {
+    const value = store.getCalendar();
+    const before = value.subscriptions.length;
+    value.subscriptions = value.subscriptions.filter((s) => s.id !== req.params.id);
+    if (value.subscriptions.length === before) return res.status(404).json({ error: '订阅不存在' });
+    value.events = value.events.filter((e) => e.subscriptionId !== req.params.id);
+    res.json(calendarPayload(store.saveCalendar(value)));
+  });
+
+  app.post('/api/calendar/subscriptions/:id/sync', async (req, res) => {
+    const result = await syncCalendarSubscription(req.params.id);
+    res.json({ ...result, calendar: calendarPayload(store.getCalendar()) });
+  });
+
+  app.post('/api/calendar/subscriptions/sync', async (_req, res) => {
+    await syncDueCalendarSubscriptions({ force: true });
+    res.json(calendarPayload(store.getCalendar()));
   });
 
   // ---------- 论文管理（小论文投稿流水线 + 大论文阶段进度） ----------
@@ -5629,7 +5848,7 @@ export function createApp({
     next();
   });
 
-  return { app, getUploadDir: () => currentUploadDir, pdfTranslate: pdfTranslateService, specialIssues: specialIssueService };
+  return { app, getUploadDir: () => currentUploadDir, pdfTranslate: pdfTranslateService, specialIssues: specialIssueService, startCalendarScheduler };
 }
 
 // ---------- 启动 ----------
@@ -5644,7 +5863,7 @@ export async function startServer(options = {}) {
     startGateway = false,
   } = options;
   if (dataDir) store.configure({ dataDir });
-  const { app, specialIssues } = createApp({
+  const { app, specialIssues, startCalendarScheduler } = createApp({
     uploadDir, defaultDataDir, defaultUploadDir, onDataDirChange, openPath, openWith, revealFile,
     installDir, saveTextFile, exportPdf, updateService,
   });
@@ -5682,11 +5901,15 @@ export async function startServer(options = {}) {
       setTimeout(startupBackup, 2500).unref?.();
       // 每日定时抓取 SI：只在真正启动服务时开启，单测走 createApp() 不受影响
       try { specialIssues?.scheduler?.start(); } catch (e) { console.error('[SI] 定时任务启动失败（忽略）：', e.message); }
+      // 订阅日历：每 10 分钟检查一次是否有订阅到期（订阅自己的刷新间隔见 preferences）
+      let stopCalendarScheduler = () => {};
+      try { stopCalendarScheduler = startCalendarScheduler?.() || stopCalendarScheduler; } catch (e) { console.error('[日历] 订阅定时任务启动失败（忽略）：', e.message); }
       resolve({
         server, port: server.address().port, app,
         gateway: startGateway ? localGatewayServer : null,
         stopGateway: () => localGatewayServer.stop().catch(() => {}),
         stopSpecialIssueScheduler: () => specialIssues?.scheduler?.stop?.(),
+        stopCalendarScheduler: () => stopCalendarScheduler(),
       });
     });
   });

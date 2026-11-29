@@ -619,11 +619,12 @@ export function deleteMarkdownNote(id) {
   return true;
 }
 
-// ---------- 自定义日历事件 / 历法显示设置 ----------
+// ---------- 自定义日历事件 / 历法显示设置 / 订阅日历 ----------
 export function getCalendar() {
-  const value = loadFile(CALENDAR_FILE, { events: [], preferences: { lunar: true, solarTerms: true, festivals: true } });
+  const value = loadFile(CALENDAR_FILE, { events: [], subscriptions: [], preferences: { lunar: true, solarTerms: true, festivals: true } });
   return {
     events: Array.isArray(value?.events) ? value.events : [],
+    subscriptions: Array.isArray(value?.subscriptions) ? value.subscriptions : [],
     preferences: { lunar: true, solarTerms: true, festivals: true, ...(value?.preferences || {}) },
   };
 }
@@ -631,6 +632,7 @@ export function getCalendar() {
 export function saveCalendar(value) {
   const next = {
     events: Array.isArray(value?.events) ? value.events : [],
+    subscriptions: Array.isArray(value?.subscriptions) ? value.subscriptions : [],
     preferences: { lunar: true, solarTerms: true, festivals: true, ...(value?.preferences || {}) },
   };
   saveFile(CALENDAR_FILE, next);
