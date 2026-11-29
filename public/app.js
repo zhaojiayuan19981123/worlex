@@ -5296,7 +5296,13 @@
 
     // 窗口尺寸变化 → 让导图重新适应（窄屏切换成纵向堆叠时尤其重要）
     let pnResizeTimer = null;
+    let cmpZoomResizeTimer = null;
     window.addEventListener('resize', () => {
+      // 译文栏宽度跟着窗口变：文本重排的整版缩放要重算滚动区域的补偿尺寸
+      if (cmp.on && cmp.style === 'flow' && Math.abs((Number(cmp.flowZoom) || 1) - 1) > 0.01) {
+        if (cmpZoomResizeTimer) clearTimeout(cmpZoomResizeTimer);
+        cmpZoomResizeTimer = setTimeout(() => { applyCmpFlowZoom(); }, 160);
+      }
       if (!pn.on) return;
       if (pnResizeTimer) clearTimeout(pnResizeTimer);
       pnResizeTimer = setTimeout(() => {
@@ -7211,7 +7217,8 @@
     style: 'page',          // page(版面还原，译文填回原 PDF 页) | flow(文本重排，连续文本流)
     drawer: false,          // 目录抽屉是否展开（目录不再占一列）
     transZoom: 1,           // 译文页缩放倍数（Ctrl + 滚轮，版面还原）
-    flowZoom: 1,            // 文本重排的等效缩放：跟随原文 ± 同比例变化，适宽回 1
+    flowZoom: 1,            // 文本重排的缩放倍数（整版放大，不是改字号）
+    zoomPane: 'pdf',        // 顶部 ± 与 Ctrl + 滚轮作用于哪一栏：pdf | trans（按最近一次点击/聚焦的区域）
     ratios: { outline: 0.15, src: 0.34, trans: 0.32, assist: 0.30 },
     activeId: null,
     transCache: new Map(),  // 单段翻译结果：blockId -> 译文（另有 localStorage 持久缓存）
@@ -7373,6 +7380,8 @@
           bar.removeEventListener('pointerup', up);
           bar.removeEventListener('pointercancel', up);
           saveCmpRatios();
+          // 栏宽变了：文本重排若在放大状态，滚动区域的补偿尺寸要跟着重算
+          if (cmp.on && cmp.style === 'flow') applyCmpFlowZoom();
         };
         bar.addEventListener('pointermove', move);
         bar.addEventListener('pointerup', up);
@@ -7391,6 +7400,8 @@
     // 与笔记模式互斥（两者要抢同一份 #prPages）
     if (pn.on) { try { await closePnNoteMode(); } catch (_) { /* ignore */ } }
     cmp.on = true;
+    // 刚进来还没有「活动区域」，顶部 ± 先对着原文（用户点了译文才切过去）
+    setZoomPane('pdf');
     loadCmpRatios();
     try {
       const saved = localStorage.getItem(CMP_STYLE_KEY);
@@ -7591,7 +7602,9 @@
     const fs = getCmpFontScale();
     window.CmpPages.setFontScale?.(fs);
     applyCmpFlowFontScale(fs);
+    applyCmpFlowZoom();      // 文本重排的整版缩放（与字号偏好分开）
     setCmpFontLabel(fs);
+    refreshZoomLabel();
   }
 
   /** 译文字号倍数（0.8 ~ 1.8） */
@@ -7609,16 +7622,71 @@
   }
 
   /**
-   * 文本重排（流式）也跟着改字号：字号偏好 × 原文缩放同步过来的倍数。
-   * 分开存是为了让「译文字号 A±」仍只改偏好，而顶部缩放只改 flowZoom，
-   * 两边叠加后一次写进 CSS 变量，来回切两种排版不会忽大忽小。
+   * 文本重排的字号偏好（A±）。**只管字号**：缩放走整版 zoom（见 applyCmpFlowZoom）。
+   * 两者分开是因为「字太小想看清字」和「整版放大看细节」是两件事，混在一起会互相抵消。
    */
   function applyCmpFlowFontScale(k) {
     const mode = cmpEl('prCmpMode');
     if (!mode) return;
     const fs = Math.round((Number(k) || 1) * 100) / 100;
-    const zoom = Number(cmp.flowZoom) || 1;
-    mode.style.setProperty('--ctp-fs', String(Math.round(fs * zoom * 100) / 100));
+    mode.style.setProperty('--ctp-fs', String(fs));
+  }
+
+  /**
+   * 文本重排的「整版缩放」。
+   *
+   * 用 transform: scale 而不是改字号，也不用 CSS zoom：
+   *   · 只改 font-size 的话块宽不变，长句被挤成更多行、图片与表格尺寸不变，看着不像放大；
+   *   · CSS zoom 会把元素宽度改按「容器宽 / 倍数」重排，视觉上又退回「行宽不变、字变大」。
+   * scale 是真正的等比放大：整块连同内外边距、行距、插图一起变大，和 PDF 那边重渲染整页同一个语义。
+   *
+   * transform 不参与布局，所以放大后要手动把滚动区域的尺寸撑到 k 倍（padding 补偿），
+   * 否则超出部分滚不到、底部会被裁掉。
+   */
+  function applyCmpFlowZoom() {
+    const box = cmpEl('cmpTransHtml');
+    const wrap = flowWrap();
+    if (!box || !wrap) return;
+    const k = Math.max(0.5, Math.min(3, Number(cmp.flowZoom) || 1));
+    // 先把上一轮的补偿与变换收掉，量出来的才是原始尺寸
+    wrap.style.transform = '';
+    wrap.style.marginRight = '';
+    wrap.style.marginBottom = '';
+    const baseW = wrap.offsetWidth;
+    const baseH = wrap.offsetHeight;
+    if (k !== 1) wrap.style.transform = `scale(${Math.round(k * 1000) / 1000})`;
+    if (k > 1 && baseW && baseH) {
+      // 用外边距撑出被放大出来的那块空间。不能改 padding：box-sizing: border-box 下
+      // padding 会压窄内容宽度，结果整段被重新折行（宽高比例失真），看着像「字变大」。
+      wrap.style.marginRight = Math.round(baseW * (k - 1)) + 'px';
+      wrap.style.marginBottom = Math.round(baseH * (k - 1)) + 'px';
+    }
+    box.classList.toggle('is-zoomed', k > 1.02);
+  }
+
+  /** 文本重排的内容包裹层：缩放挂它身上，块都渲染在它里面 */
+  function flowWrap() {
+    const box = cmpEl('cmpTransHtml');
+    if (!box) return null;
+    let wrap = null;
+    for (const el of box.children) {
+      if (el.classList?.contains('cmp-flow-zoom')) { wrap = el; break; }
+    }
+    if (!wrap) {
+      wrap = document.createElement('div');
+      wrap.className = 'cmp-flow-zoom';
+      box.insertBefore(wrap, box.firstChild);
+    }
+    return wrap;
+  }
+
+  function setFlowZoom(z) {
+    const next = Math.max(0.5, Math.min(3, Math.round((Number(z) || 1) * 1000) / 1000));
+    if (Math.abs(next - (Number(cmp.flowZoom) || 1)) < 0.001) return next;
+    cmp.flowZoom = next;
+    applyCmpFlowZoom();
+    if (cmp.style === 'flow') setCmpZoomLabel(next);
+    return next;
   }
 
   /** 步进调节译文字号（0.1 一档），版面还原要重排，文本重排只改一个 CSS 变量 */
@@ -7630,16 +7698,24 @@
     setCmpFontLabel(next);
   }
 
-  /** 译文页缩放百分比（只在「版面还原」下显示；点它回到适应宽度） */
+  /** 译文栏当前的缩放倍数（版面还原 = 页缩放，文本重排 = 整版 zoom） */
+  function transZoomValue() {
+    if (cmp.style === 'flow') return Number(cmp.flowZoom) || 1;
+    return Number(window.CmpPages?.getZoom?.()) || cmp.transZoom || 1;
+  }
+
+  /** 译文栏缩放百分比（两种排版都有；点它回到 100%） */
   function setCmpZoomLabel(z) {
     const n = Math.round((Number(z) || 1) * 100);
     cmp.transZoom = (Number(z) || 1);
     const el = cmpEl('cmpTransZoom');
-    if (!el) return;
-    el.textContent = n + '%';
-    el.title = n === 100
-      ? '适应宽度（Ctrl + 滚轮可缩放译文页）'
-      : '当前 ' + n + '%，点击回到「适应宽度」';
+    if (el) {
+      el.textContent = n + '%';
+      el.title = n === 100
+        ? '适应宽度（Ctrl + 滚轮可缩放译文）'
+        : '当前 ' + n + '%，点击回到「适应宽度」';
+    }
+    refreshZoomLabel();
   }
 
   /** 点了译文页上的某一块：原文定位过去，按需翻译由调用方决定 */
@@ -8182,14 +8258,17 @@
   function renderCmpHtml(blocks) {
     const box = cmpEl('cmpTransHtml');
     if (!box) return;
+    const wrap = flowWrap();
+    if (!wrap) return;
     const list = Array.isArray(blocks) ? blocks : (Array.isArray(cmp.data?.blocks) ? cmp.data.blocks : []);
     if (!list.length) {
-      box.innerHTML = '<div class="cmp-flow-empty">暂无对照数据</div>';
+      wrap.innerHTML = '<div class="cmp-flow-empty">暂无对照数据</div>';
       return;
     }
     // 滚动位置跟着重排走：数据换版时用户读的仍是同一段
     const ratio = box.scrollTop / Math.max(1, box.scrollHeight);
-    box.innerHTML = list.map(cmpBlockHtml).join('');
+    wrap.innerHTML = list.map(cmpBlockHtml).join('');
+    applyCmpFlowZoom();     // 重铺会丢掉 zoom 之外的布局，铺完再确认一次倍数
     if (ratio > 0.02) box.scrollTop = ratio * Math.max(0, box.scrollHeight - box.clientHeight);
   }
 
@@ -8201,14 +8280,16 @@
       b.classList.toggle('active', b.dataset.cmpstyle === cmp.style);
     });
     cmpEl('prCmpMode')?.setAttribute('data-style', cmp.style);
-    // 缩放百分比只对「版面还原」有意义（文本重排本身是流式排版，没有页面可比）
-    cmpEl('cmpTransZoom')?.classList.toggle('hidden', cmp.style !== 'page');
     if (cmp.style === 'page') {
       // 版面还原刚从 display:none 出来：宽度是 0 的时候铺过一版，必须按真实宽度重排
       requestAnimationFrame(() => window.CmpPages?.refit());
+    } else {
+      // 文本重排的 zoom 挂在包裹层上，从 display:none 出来时补一次
+      applyCmpFlowZoom();
     }
-    // 两种读法共用字号倍数与同一份标注：切过去也要立刻长出来
+    // 两种读法共用字号倍数、缩放百分比与同一份标注：切过去也要立刻长出来
     applyCmpFlowFontScale(getCmpFontScale());
+    setCmpZoomLabel(transZoomValue());
     syncAnnotationsToCmp();
     if (cmp.activeId) markCmpBlockActive(cmp.activeId);
   }
@@ -8307,7 +8388,8 @@
       const br = box.getBoundingClientRect();
       const er = el.getBoundingClientRect();
       const fully = er.top >= br.top + 12 && er.bottom <= br.bottom - 12;
-      if (!fully) box.scrollTop += (er.top - br.top) - Math.max(24, br.height * 0.22);
+      // getBoundingClientRect 给的是缩放后的视觉像素，scrollTop 是布局像素 → 要除以倍数
+      if (!fully) box.scrollTop += ((er.top - br.top) - Math.max(24, br.height * 0.22)) / (Number(cmp.flowZoom) || 1);
       return;
     }
     window.CmpPages?.focus(id, { flash: false });
@@ -8906,7 +8988,11 @@
     });
 
     // 缩放百分比 → 回到适应宽度
-    cmpEl('cmpTransZoom')?.addEventListener('click', () => window.CmpPages?.fitWidth?.());
+    // 译文栏自己的百分比按钮：只把译文拉回 100%，原文不受影响
+    cmpEl('cmpTransZoom')?.addEventListener('click', () => {
+      if (cmp.style === 'flow') setFlowZoom(1);
+      else window.CmpPages?.fitWidth?.();
+    });
 
     // 译文字号：只影响译文栏（原文 PDF 的缩放是另一回事，用顶部那个 ±）
     cmpEl('cmpFontDec')?.addEventListener('click', () => stepCmpFontScale(-0.1));
@@ -11542,9 +11628,6 @@
 
   function fitWidth() {
     if (!pr.doc) return;
-    // 「适宽」是两边的共同基线：文本重排的等效缩放也一起回位
-    cmp.flowZoom = 1;
-    applyCmpFlowFontScale(getCmpFontScale());
     const pages = $('prPages');
     if (!pages) return;
     // 可用宽度按「#prPages 当前所在的宿主」量 —— 它会随阅读形态被搬来搬去
@@ -11560,40 +11643,68 @@
     const size = getPageDisplaySize(pr.pageNum);
     if (!size?.w) return;
     pr.scale = Math.max(0.5, Math.min(4, avail / size.w));
-    $('prZoomLabel').textContent = Math.round(pr.scale * 100) + '%';
-    // 「适宽」对两栏都成立：原文按自己的宽度铺满，译文页也回到它自己的适应宽度
-    if (cmp.on) window.CmpPages?.fitWidth?.();
+    // 「适宽」只管原文：译文栏有自己的适宽（译文头部的百分比按钮），
+    // 两边缩放互不影响，这里不去碰它。
+    refreshZoomLabel();
     rescaleAllPages();
   }
 
   /**
-   * 改原文缩放。
-   *
-   * 对照精读下同时按**同比例**改译文页的缩放：顶部那个 ± 原来只动原文，译文栏仍
-   * 停在「适应宽度」，两边字号差一截，调起来像按钮坏了。同比例（而不是同一个百分比）
-   * 是因为两栏宽度本来就不同，各自适应宽度才是基线 100%。
+   * 改原文缩放。**不再带动译文**：两栏各有一套独立的缩放状态，
+   * 调一边不动另一边（译文走 zoomTransBy）。
    */
   function zoomPdfBy(delta) {
     const prev = pr.scale;
     pr.scale = Math.max(0.5, Math.min(4, prev + delta));
-    $('prZoomLabel').textContent = Math.round(pr.scale * 100) + '%';
-    syncCmpZoomRatio(pr.scale / Math.max(0.01, prev));
+    refreshZoomLabel();
   }
 
-  function syncCmpZoomRatio(ratio) {
+  /** 改译文缩放：版面还原重铺整页，文本重排整版 zoom；都不碰原文 */
+  function zoomTransBy(step) {
     if (!cmp.on) return;
-    if (!(ratio > 0) || Math.abs(ratio - 1) < 0.001) return;
     if (cmp.style === 'page') {
-      const z = window.CmpPages?.getZoom?.() || 1;
-      window.CmpPages?.setZoom?.(z * ratio);
+      const z = Number(window.CmpPages?.getZoom?.()) || 1;
+      window.CmpPages?.setZoom?.(z * step);
       return;
     }
-    // 文本重排没有「页」可缩放，用等效字号倍数跟着原文同比例走。
-    const prev = Number(cmp.flowZoom) || 1;
-    const next = Math.max(0.5, Math.min(4, Math.round(prev * ratio * 1000) / 1000));
-    if (Math.abs(next - prev) < 0.001) return;
-    cmp.flowZoom = next;
-    applyCmpFlowFontScale(getCmpFontScale());
+    setFlowZoom((Number(cmp.flowZoom) || 1) * step);
+  }
+
+  /**
+   * 顶部 ± 的目标：看最近一次点击 / 聚焦在哪一栏。
+   * 点译文内容就调译文，点原文内容就调原文；点别处（工具栏、抽屉）保持上一次的目标。
+   */
+  function zoomActiveBy(delta) {
+    if (cmp.on && cmp.zoomPane === 'trans') {
+      zoomTransBy(delta > 0 ? 1.1 : 1 / 1.1);
+      return;
+    }
+    zoomPdfBy(delta);
+    rescaleAllPages();
+  }
+
+  function setZoomPane(pane) {
+    const next = pane === 'trans' && cmp.on ? 'trans' : 'pdf';
+    if (cmp.zoomPane === next) return;
+    cmp.zoomPane = next;
+    cmpEl('prCmpMode')?.setAttribute('data-zoomtarget', next);
+    refreshZoomLabel();
+  }
+
+  /** 顶部百分比始终显示「当前会被缩放的那一栏」的值，并标出目标 */
+  function refreshZoomLabel() {
+    const el = $('prZoomLabel');
+    if (!el) return;
+    const onTrans = cmp.on && cmp.zoomPane === 'trans';
+    const z = onTrans ? transZoomValue() : pr.scale;
+    const n = Math.round((Number(z) || 1) * 100);
+    el.textContent = (onTrans ? '译 ' : '') + n + '%';
+    el.dataset.target = onTrans ? 'trans' : 'pdf';
+    el.title = onTrans
+      ? `正在缩放译文（${n}%）；点一下原文区域可切回原文`
+      : `正在缩放原文（${n}%）；点一下译文区域可切到译文`;
+    const seg = el.closest('.pr-seg');
+    if (seg) seg.title = `缩放：当前作用于${onTrans ? '译文' : '原文'}（Ctrl + 滚轮同理）`;
   }
 
   function bindPdfReader() {
@@ -11737,8 +11848,9 @@
         if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
     });
-    $('prZoomOut').addEventListener('click', () => { zoomPdfBy(-0.2); rescaleAllPages(); });
-    $('prZoomIn').addEventListener('click', () => { zoomPdfBy(0.2); rescaleAllPages(); });
+    // 顶部 ± 跟着「最近一次操作的区域」走：在译文里点过就调译文，在原文里点过就调原文
+    $('prZoomOut').addEventListener('click', () => { zoomActiveBy(-0.2); });
+    $('prZoomIn').addEventListener('click', () => { zoomActiveBy(0.2); });
     $('prFitWidth').addEventListener('click', fitWidth);
     $('prRotateLeft').addEventListener('click', () => rotateCurrentPage(-90));
     $('prRotateRight').addEventListener('click', () => rotateCurrentPage(90));
@@ -11787,14 +11899,15 @@
     $('btnPrChatSummary')?.addEventListener('click', () => { summarizeCurrentUnit(); });
 
     // Ctrl + 鼠标滚轮 / 笔记本触控板捏合 缩放（Chromium 中捏合手势会带 ctrlKey 的 wheel 事件）
+    // 原文区只动原文：译文栏有自己的一套缩放，这里不联动。
     let zoomDebounce = null;
     $('prPages').addEventListener('wheel', (e) => {
       if (!pr.open || !(e.ctrlKey || e.metaKey)) return;
       e.preventDefault();
+      setZoomPane('pdf');
       const prev = pr.scale;
       pr.scale = Math.max(0.5, Math.min(4, prev + (e.deltaY > 0 ? -0.07 : 0.07)));
-      $('prZoomLabel').textContent = Math.round(pr.scale * 100) + '%';
-      syncCmpZoomRatio(pr.scale / Math.max(0.01, prev));
+      refreshZoomLabel();
       clearTimeout(zoomDebounce);
       zoomDebounce = setTimeout(() => {
         const c = $('prPages');
@@ -11804,6 +11917,30 @@
       }, 60);
     }, { passive: false });
 
+    // ---- 缩放目标：按「最近一次点击 / 聚焦 / 滚轮所在的栏」判断 ----
+    // 只认原文栏和译文栏两块区域，点工具栏 / 抽屉时保持上一次的目标不变。
+    const paneOf = (target) => {
+      if (!target?.closest) return null;
+      if (target.closest('.cmp-pane.cmp-trans')) return 'trans';
+      if (target.closest('.cmp-pdf-host') || target.closest('.pr-main') || target.closest('#prPages')) return 'pdf';
+      return null;
+    };
+    const notePane = (target) => { const p = paneOf(target); if (p) setZoomPane(p); };
+    document.addEventListener('pointerdown', (e) => notePane(e.target), true);
+    document.addEventListener('focusin', (e) => notePane(e.target), true);
+    // 不按 Ctrl 的普通滚动也说明「我在读这一栏」，跟着切目标
+    document.addEventListener('wheel', (e) => notePane(e.target), { capture: true, passive: true });
+
+    // 文本重排（流式）的 Ctrl + 滚轮：只缩放译文栏，且是整版缩放（不是改字号）
+    let flowZoomTimer = 0;
+    cmpEl('cmpTransHtml')?.addEventListener('wheel', (e) => {
+      if (!cmp.on || cmp.style !== 'flow' || !(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      setZoomPane('trans');
+      setFlowZoom((Number(cmp.flowZoom) || 1) * (e.deltaY > 0 ? 1 / 1.1 : 1.1));
+      clearTimeout(flowZoomTimer);
+      flowZoomTimer = setTimeout(() => { applyCmpFlowZoom(); }, 60);
+    }, { passive: false });
     // ---- 高亮颜色：顶部按钮 → 弹出取色；色块变化同步到按钮上的圆点 ----
     const colorBtn = $('prColorBtn');
     const colorPop = $('prColorPop');
@@ -14789,15 +14926,27 @@
   window.__cmpTest = {
     flowSelection: () => cmpFlowSelection(window.getSelection()),
     markFlow: (anns) => applyCmpFlowMarks(anns || []),
-    zoomFlow: (ratio) => {
-      const wasOn = cmp.on;
-      const wasStyle = cmp.style;
-      cmp.on = true;
-      cmp.style = 'flow';
-      try { syncCmpZoomRatio(ratio); } finally { cmp.on = wasOn; cmp.style = wasStyle; }
-      return cmp.flowZoom;
-    },
+    // 设为给定倍数（1 = 原大小），返回落地后的值
+    zoomFlow: (k) => setFlowZoom(k),
     flowZoom: () => cmp.flowZoom,
+    zoomPane: () => cmp.zoomPane,
+    transZoom: () => transZoomValue(),
+    pdfZoom: () => pr.scale,
+    // 顶部 ± 的等价入口：验证「按活动区域分派」而不必真的点按钮
+    zoomActive: (delta) => { zoomActiveBy(delta); return { pane: cmp.zoomPane, pdf: pr.scale, trans: transZoomValue() }; },
+    setPane: (pane) => { setZoomPane(pane); return cmp.zoomPane; },
+    // 仅自动化：真实进入对照精读要 PDF + 译文数据，这里只把外壳打开，
+    // 好让「点哪栏调哪栏」在真实的两栏 DOM 上跑完整事件链（不改任何缩放数值）
+    compare: (on) => {
+      cmp.on = !!on;
+      pr.open = !!on;   // 原文区的 Ctrl+滚轮带 pr.open 守卫，这里一并置位
+      cmpEl('prCmpMode')?.classList.toggle('hidden', !on);
+      document.querySelector('.pr-body')?.classList.toggle('hidden', !!on);
+      cmpEl('prCmpMode')?.setAttribute('data-zoomtarget', cmp.zoomPane);
+      if (!on) setZoomPane('pdf');
+      refreshZoomLabel();
+      return { on: cmp.on, pane: cmp.zoomPane };
+    },
   };
   // 自动化定位：某块在屏幕上的中心点与它所在页的显示矩形。
   // 测试用它做**真实鼠标点击**（而不是直接调内部函数），这样走的是完整的事件链路。

@@ -47,22 +47,25 @@ test('译文字号控件：界面有按钮，比例记在 localStorage', () => {
   assert.match(css, /--ctp-fs, 1/, '文本重排的字号没有接 CSS 变量');
 });
 
-test('缩放：顶部 ± 按同比例带动译文栏，适宽两边一起回位', () => {
-  assert.match(app, /function zoomPdfBy\(delta\)/, '缺少统一的缩放函数');
-  assert.match(app, /function syncCmpZoomRatio\(ratio\)/, '缺少译文栏同比例缩放');
-  const sync = app.slice(app.indexOf('function syncCmpZoomRatio(ratio)'), app.indexOf('function bindPdfReader()'));
-  // v3.2.1：文本重排也接进同一条链路，不能再有「非 page 就 return」的早退
-  assert.doesNotMatch(sync, /cmp\.style !== 'page'/, '文本重排不能被排除在同步之外');
-  assert.match(sync, /cmp\.style === 'page'/, '版面还原仍走独立的译文页缩放');
-  assert.match(sync, /cmp\.flowZoom = next/, '文本重排要按同比例改等效缩放');
-  assert.match(sync, /getZoom\?\.\(\) \|\| 1/, '同步时要基于译文栏当前倍数');
-  assert.match(sync, /setZoom\?\.\(z \* ratio\)/, '译文栏缩放要按比例乘');
-  // 按钮与 Ctrl+滚轮都走同一个函数，避免两条路径行为不一致
-  assert.match(app, /\$\('prZoomIn'\)\.addEventListener\('click', \(\) => \{ zoomPdfBy\(0\.2\)/, '放大按钮没走 zoomPdfBy');
-  assert.match(app, /\$\('prZoomOut'\)\.addEventListener\('click', \(\) => \{ zoomPdfBy\(-0\.2\)/, '缩小按钮没走 zoomPdfBy');
-  const fit = app.slice(app.indexOf('function fitWidth() {'), app.indexOf('function bindPdfReader()'));
-  assert.match(fit, /CmpPages\?\.fitWidth/, '「适宽」没有把译文页一起复位');
-  assert.match(fit, /cmp\.flowZoom = 1/, '「适宽」也要把文本重排带回基线');
+test('缩放：原文与译文各管各的，顶部 ± 按当前操作的栏分派', () => {
+  assert.match(app, /function zoomPdfBy\(delta\)/, '缺少原文缩放函数');
+  const pdf = app.slice(app.indexOf('function zoomPdfBy(delta)'), app.indexOf('function zoomTransBy(step)'));
+  assert.doesNotMatch(pdf, /syncCmpZoomRatio|CmpPages\?\.setZoom/, '改原文缩放绝不能碰译文');
+
+  assert.match(app, /function zoomTransBy\(step\)/, '缺少译文缩放函数');
+  const trans = app.slice(app.indexOf('function zoomTransBy(step)'), app.indexOf('function zoomActiveBy(delta)'));
+  assert.match(trans, /CmpPages\?\.setZoom/, '版面还原仍走译文页缩放');
+  assert.match(trans, /setFlowZoom/, '文本重排走整版缩放');
+  assert.doesNotMatch(trans, /pr\.scale/, '改译文缩放绝不能碰原文');
+
+  const act = app.slice(app.indexOf('function zoomActiveBy(delta)'), app.indexOf('function setZoomPane(pane)'));
+  assert.match(act, /cmp\.zoomPane === 'trans'/, '顶部 ± 要按当前操作的栏分派');
+  assert.match(app, /function setZoomPane\(pane\)/, '缺少「当前缩放目标」的切换入口');
+
+  // 「适宽」只管原文；译文栏有它自己的百分比按钮
+  const fit = app.slice(app.indexOf('function fitWidth() {'), app.indexOf('function zoomPdfBy(delta)'));
+  assert.doesNotMatch(fit, /CmpPages\?\.fitWidth/, '「适宽」不能顺手把译文复位');
+  assert.doesNotMatch(fit, /cmp\.flowZoom = 1/, '「适宽」不能顺手把文本重排复位');
 });
 
 test('译文标注：按 blockId + 字符区间贴标记，先清后贴（幂等）', () => {

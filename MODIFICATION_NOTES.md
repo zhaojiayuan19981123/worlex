@@ -1,3 +1,85 @@
+## v3.2.2：原文 / 译文缩放彻底分开 + 文本重排整版缩放（2026-11-30）
+
+### 需求
+1. 「取消『放大原文时译文同步放大』的联动逻辑，确保原文和译文缩放互不影响」
+2. 「保留 Ctrl + 鼠标滚轮缩放：当前点击或聚焦的内容在译文区域时，仅缩放译文；在原文区域时，仅缩放原文」
+3. 「页面上方的调节按钮也按当前点击区域判断目标」
+4. 「缩放应作用于对应区域的整个版面，包括布局和元素尺寸，不要通过单纯放大字体实现，也不要改变另一侧内容的缩放状态」
+
+### 为什么把联动拆掉
+
+v3.2.1 是按「两边一起变才不别扭」的假设做的同比例联动。实际用起来是反的：
+对照精读时两边常看的是**不同粒度**——原文盯图表里的细小标注，译文只想顺着读。
+一起缩放会把已经调好的那一边顶掉。所以这版把两侧做成两个完全独立的状态：
+
+| | 状态 | 缩放方式 |
+|---|---|---|
+| 原文 | `pr.scale` | 重渲染整页（原有） |
+| 译文·版面还原 | `CmpPages.state.zoom` | 重铺整页：底图、块坐标、字号一起重算 |
+| 译文·文本重排 | `cmp.flowZoom` | 内容包裹层 `transform: scale` |
+
+### 目标怎么判定
+
+`cmp.zoomPane: 'pdf' | 'trans'`，由三类事件更新，只认两个区域：
+
+```js
+const paneOf = (target) => {
+  if (target.closest('.cmp-pane.cmp-trans')) return 'trans';
+  if (target.closest('.cmp-pdf-host') || target.closest('.pr-main') || target.closest('#prPages')) return 'pdf';
+  return null;                      // 工具栏 / 抽屉：保持上一次的目标
+};
+document.addEventListener('pointerdown', (e) => notePane(e.target), true);
+document.addEventListener('focusin',  (e) => notePane(e.target), true);
+document.addEventListener('wheel',    (e) => notePane(e.target), { capture: true, passive: true });
+```
+
+顶部按钮走 `zoomActiveBy(delta)` → 按 `cmp.zoomPane` 分派到 `zoomPdfBy` 或 `zoomTransBy`。
+标签显示「当前目标那一栏」的百分比，译文时是 `译 150%`（主色 + 下划线），标题里写明当前作用对象。
+
+### 文本重排：为什么不是改字号，也不是 CSS zoom
+
+- **改 font-size**（v3.2.1 的做法）：块宽不变，长句被挤成更多行；图片、表格、块内边距尺寸不动，
+  视觉上只是「字变大了」，不符合「整版缩放」。
+- **CSS `zoom`**：一开始选了它，实测（`.debug/e2e-zoom.mjs`）块宽 480 → **272**。
+  原因是 zoom 会按「容器宽 / 倍数」重新分配可用宽度，内容重新折行，又一次退回「行宽不变、字变大」。
+- **`transform: scale`**：整块连同内外边距、行距、插图一起等比放大，块宽 480 → 768、块高 43 → 68.8，
+  比例都是 1.60，字号仍是 13.5px。
+
+transform 不参与布局，所以放大后要手动撑开滚动区域：
+
+```js
+wrap.style.transform = `scale(${k})`;
+wrap.style.marginRight = Math.round(baseW * (k - 1)) + 'px';
+wrap.style.marginBottom = Math.round(baseH * (k - 1)) + 'px';
+```
+
+用 **margin 而不是 padding**：`box-sizing: border-box` 下加 padding-right 会把内容宽度压窄，
+整段重新折行（实测块宽反而变成 272、块高却放大到 2.53 倍，宽高比例失真）。
+另外 `.cmp-flow-zoom` 必须 `width: 100%`——auto 宽度会被 margin 吃掉，同样压窄内容。
+
+配套改动：`#cmpTransHtml` 只当滚动容器（padding 归零、`overflow-x: auto`），
+内容包一层 `.cmp-flow-zoom` 承接 padding 与 transform；`cmpFocusTrans` 的滚动定位
+要把视觉像素除以倍数（`getBoundingClientRect` 受 transform 影响，`scrollTop` 不受）。
+栏宽拖拽结束、窗口 resize 时重算补偿尺寸。
+
+### 顺带修的 bug
+
+`#cmpTransZoom`（译文栏的缩放百分比）一直复用 `.ctp-zoom` 类，而这个类同时属于页面上
+「看原图」的小图标：`width:20px; opacity:0; position:absolute; pointer-events:none`。
+之前它只在版面还原下出现、又几乎没人点，所以没暴露；这版改成常显后立刻发现
+「按钮宽 20px、透明、点不到」。新增独立类 `.ctp-pct` 解决。
+
+### 验证
+
+- `test/v312-features.test.mjs`、`test/v321-reading.test.mjs` 里关于「同比例联动 / 字号乘倍数」
+  的契约按新语义重写：原文函数里不能出现 `CmpPages.setZoom`，译文函数里不能出现 `pr.scale`；
+  「适宽」不得再复位译文。
+- `.debug/e2e-zoom.mjs` 33 条全部通过（真实两栏 DOM + 真实鼠标点击 / Ctrl+滚轮 / 真实按钮）：
+  点译文→`译 110%`、原文缩放不动；点原文→`140%`、译文缩放不动；
+  两种排版各自回 100%；文本重排整版缩放宽高比 1.60 / 1.60、字号不变、可横向滚动；
+  版面还原下 `setZoom` 被调用且 `pr.scale` 不变。
+- 前端相关测试 83 条全过。
+
 ## v3.2.1：两种排版同步缩放 + 文本重排高亮 + 期刊批量删除（2026-11-27）
 
 ### 需求

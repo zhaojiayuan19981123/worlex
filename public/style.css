@@ -1556,7 +1556,14 @@ mark.anno-c-purple { color: var(--primary); background: none; }
 .pr-nav { display: flex; align-items: center; gap: 6px; }
 .pr-page-input { width: 48px; padding: 5px 6px; border: 1px solid var(--border); border-radius: 7px; text-align: center; font-size: 13px; font-weight: 600; background: var(--surface); color: var(--text); }
 .pr-page-total { font-size: 13px; color: var(--text-3); white-space: nowrap; }
-.pr-zoom-label { font-size: 12.5px; font-weight: 600; color: var(--text-2); min-width: 40px; text-align: center; font-variant-numeric: tabular-nums; }
+.pr-zoom-label { position: relative; font-size: 12.5px; font-weight: 600; color: var(--text-2); min-width: 40px; text-align: center; font-variant-numeric: tabular-nums; }
+/* 缩放的当前目标：调译文时数字前面加「译」、整组换主色并加下划线，
+   避免「按了没反应 / 数字怎么变了」的错觉（显示的始终是当前目标那一栏的百分比） */
+.pr-zoom-label[data-target="trans"] { color: var(--primary); }
+.pr-zoom-label[data-target="trans"]::after {
+  content: ''; position: absolute; left: 7px; right: 7px; bottom: 1px; height: 2px;
+  border-radius: 1px; background: currentColor; opacity: .75;
+}
 .pr-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; row-gap: 6px; }
 .pr-colors { display: flex; gap: 5px; }
 /* 高亮色圆点：颜色由下面的语义变量给（**不写死 inline style**），
@@ -4331,6 +4338,12 @@ body.pn-resizing * { cursor: col-resize !important; }
 
 /* ---------- 中右：译文流 ---------- */
 .cmp-flow { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 16px 18px 90px; min-height: 0; }
+/* 文本重排：缩放挂在里面那层包裹上，所以滚动容器自己不能有内边距（否则放大后内边距不跟着变），
+   并且要留出横向滚动 —— 整版放大后一行会超出栏宽，裁掉就看不全了 */
+.cmp-flow.cmp-flow-html { padding: 0; overflow-x: auto; }
+/* width 固定 100%：放大时的外边距补偿才不会反过来压窄内容（auto 宽度会被 margin 吃掉） */
+.cmp-flow-zoom { width: 100%; padding: 16px 18px 90px; transform-origin: 0 0; }
+.cmp-flow-html.is-zoomed .cmp-flow-empty { width: 100%; }
 .cmp-flow-empty { padding: 48px 18px; text-align: center; font-size: 12.5px; color: var(--ink-3); line-height: 2; }
 
 .cmp-block {
@@ -4561,15 +4574,16 @@ body.pn-resizing * { cursor: col-resize !important; }
 .cmp-trans .cmp-pane-head { flex-wrap: wrap; row-gap: 6px; }
 .ctp-style-seg { margin-left: auto; }
 .ctp-style-seg .pn-seg-btn { padding: 4px 8px; font-size: 11.5px; }
-/* 缩放百分比：只在「版面还原」下有意义，点一下回到适应宽度 */
-.ctp-zoom {
+/* 译文栏的缩放百分比：点一下回到适应宽度。
+   单独一个类名，不要复用 .ctp-zoom —— 那是页面上的「看原图」图标类，
+   带着 width:20px / opacity:0 / position:absolute，套过来会变成看不见也点不到。 */
+.ctp-pct {
   flex-shrink: 0; height: 22px; padding: 0 7px; margin-left: 6px;
   border: 1px solid var(--hair); border-radius: 5px; background: var(--surface);
   font: 500 11px/20px -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
   color: var(--ink-2); font-variant-numeric: tabular-nums; cursor: pointer;
 }
-.ctp-zoom:hover { border-color: var(--ink-3); color: var(--ink); }
-.ctp-zoom.hidden { display: none; }
+.ctp-pct:hover { border-color: var(--ink-3); color: var(--ink); }
 
 /* 选中块的操作条：贴译文栏底部，只在选中时出现（旧版是每条译文头上挂一排按钮） */
 .cmp-block-bar {

@@ -15,27 +15,29 @@ const css = read('public/style.css');
 
 const slice = (from, to) => app.slice(app.indexOf(from), app.indexOf(to));
 
-test('缩放：版面还原与文本重排都跟随原文同比例变化', () => {
+test('译文缩放：两种排版都能缩，且是整版缩放而不是改字号', () => {
   const state = slice('const cmp = {', 'function cmpEl(id)');
-  assert.match(state, /flowZoom: 1,/, '文本重排要有自己的等效缩放状态');
-  const zoom = slice('function syncCmpZoomRatio(ratio)', 'function bindPdfReader()');
+  assert.match(state, /flowZoom: 1,/, '文本重排要有自己的缩放状态');
+  assert.match(state, /zoomPane: 'pdf'/, '要有「当前缩放作用于哪一栏」的状态');
+  const zoom = slice('function zoomTransBy(step)', 'function zoomActiveBy(delta)');
   assert.match(zoom, /if \(cmp\.style === 'page'\)/, '版面还原继续走 CmpPages.setZoom');
-  assert.match(zoom, /setZoom\?\.\(z \* ratio\)/, '版面还原的同比例联动不能被改坏');
-  assert.match(zoom, /cmp\.flowZoom = next/, '文本重排必须吃下同一个比例');
-  assert.match(zoom, /applyCmpFlowFontScale\(getCmpFontScale\(\)\)/, '改完要立刻重算 CSS 变量');
-  const fit = slice('function fitWidth() {', '/**\n   * 改原文缩放。');
-  assert.match(fit, /cmp\.flowZoom = 1/, '「适宽」要把两边一起带回基线');
-  const buttons = slice("function bindPdfReader()", 'function setAnnotationColor');
-  assert.match(buttons, /zoomPdfBy\(0\.2\)/, '放大按钮还在');
-  assert.match(buttons, /zoomPdfBy\(-0\.2\)/, '缩小按钮还在');
+  assert.match(zoom, /window\.CmpPages\?\.setZoom\?\.\(z \* step\)/, '版面还原按倍数乘');
+  assert.match(zoom, /setFlowZoom/, '文本重排走自己的整版缩放');
+  assert.doesNotMatch(zoom, /applyCmpFlowFontScale/, '缩放不该退化成改字号');
+  const apply = slice('function applyCmpFlowZoom()', 'function flowWrap()');
+  assert.match(apply, /wrap\.style\.transform = `scale\(/, '文本重排必须整版等比缩放（布局与元素尺寸一起变）');
+  assert.doesNotMatch(apply, /style\.zoom =|font-size|fontSize/, '不能退回 CSS zoom 或改字号');
+  assert.match(apply, /marginRight/, 'transform 不参与布局，要手动用外边距把滚动区域撑开');
+  assert.doesNotMatch(apply, /style\.paddingRight/, '不能用 padding 补偿：border-box 下会把内容压窄、重新折行');
 });
 
-test('文本重排字号 = 用户字号偏好 × 缩放倍数', () => {
-  const fsFn = slice('function applyCmpFlowFontScale(k)', 'function stepCmpFontScale(delta)');
-  assert.match(fsFn, /cmp\.flowZoom/, '不能丢掉缩放倍数');
-  assert.match(fsFn, /fs \* zoom/, '两个倍数要相乘后一次落地');
+test('文本重排：字号偏好与整版缩放分开落地', () => {
+  const fsFn = slice('function applyCmpFlowFontScale(k)', 'function applyCmpFlowZoom()');
+  assert.doesNotMatch(fsFn, /cmp\.flowZoom|fs \* zoom/, '字号只写字号，不能再乘缩放倍数');
   assert.match(fsFn, /setProperty\('--ctp-fs'/, '仍然写回原来的 CSS 变量');
   assert.match(css, /\.cmp-block-text \{ font-size: calc\(13\.5px \* var\(--ctp-fs, 1\)\);/, '流式正文仍按变量定字号');
+  assert.match(css, /\.cmp-flow\.cmp-flow-html \{ padding: 0/, '滚动容器不能自带内边距，否则缩放只放大内容不放大留白');
+  assert.match(css, /\.cmp-flow-zoom \{ width: 100%; padding:/, '内边距跟着包裹层一起缩放；宽度必须固定 100% 才不会被缩放补偿压窄');
 });
 
 test('文本重排选区能产出 blockId + tr，走同一条标注链路', () => {
