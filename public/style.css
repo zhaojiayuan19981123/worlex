@@ -3930,6 +3930,9 @@ body.pn-resizing * { cursor: col-resize !important; }
 .pn-mind-sep { width: 1px; height: 16px; background: var(--border); margin: 0 2px; }
 .pn-mind-spacer { flex: 1; min-width: 4px; }
 .pn-mind-host { flex: 1; min-height: 0; position: relative; overflow: hidden; background: var(--surface); }
+/* 容器本身要能接焦点（Tab / Enter / F2 等快捷键才有着落），但不该给它画鼠标焦点框 */
+.pn-mind-host:focus { outline: none; }
+.pn-mind-host:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 
 /* ---------- 样式面板（对标 XMind 右侧样式栏） ---------- */
 .pn-mind-style {

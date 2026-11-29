@@ -4485,9 +4485,46 @@
 
   // ---------- 右栏：思维导图视图 ----------
 
+  /**
+   * 让导图容器能「接住」焦点。
+   *
+   * 阅读器打开时 interface.js 会把焦点收进 .pdf-reader，之后 keydown 的事件目标是那个
+   * 容器而不是 document.body，库默认的 defaultEnableCheck 直接判否 → Tab / Enter / F2
+   * 全都没反应。这里给容器 tabIndex=-1，并在画布上按下鼠标（且不是落在输入控件里）时
+   * 把焦点交给它，快捷键就能正常触发。
+   */
+  function ensurePnMindFocusable(host) {
+    if (!host) return;
+    // 注意：普通 div 的 tabIndex 读出来就是 -1，靠它判断「是否已可聚焦」会漏掉——必须显式写
+    // 上 tabindex 属性，元素才真的能接住焦点。
+    if (host.getAttribute('tabindex') !== '-1') host.setAttribute('tabindex', '-1');
+    if (host.dataset.focusBound === '1') return;
+    host.dataset.focusBound = '1';
+    host.addEventListener('pointerdown', (e) => {
+      const target = e.target;
+      if (target?.closest?.('input, textarea, select, [contenteditable="true"], .smm-richtext-node-edit-wrap, .smm-node-edit-wrap')) return;
+      try { host.focus({ preventScroll: true }); } catch (_) { /* ignore */ }
+    }, true);
+    // 编辑结束时库只是把编辑框 display:none 掉，焦点会掉回 body；interface.js 的对话框守卫
+    // 在下一帧发现「焦点跑到阅读器外」，会把焦点拽到阅读器的第一个按钮（返回）上 ——
+    // 这时再按一次 Enter 就把阅读器关了。这里在微任务里把焦点收回画布（早于 rAF），
+    // 守卫就不会误判；若库紧接着要给下一个节点开编辑框（焦点已在新编辑框里），则不动。
+    host.addEventListener('focusout', (e) => {
+      if (!e.target?.closest?.('.smm-richtext-node-edit-wrap, .smm-node-edit-wrap')) return;
+      queueMicrotask(() => {
+        if (!host.isConnected) return;
+        const active = document.activeElement;
+        if (!active || active === document.body) {
+          try { host.focus({ preventScroll: true }); } catch (_) { /* ignore */ }
+        }
+      });
+    }, true);
+  }
+
   function renderPnMind() {
     const host = pnEl('pnMindHost');
     if (!host) return;
+    ensurePnMindFocusable(host);
     const lib = window.simpleMindMap;
     if (!lib || !lib.default) { host.innerHTML = '<div class="pn-md-empty">思维导图组件加载失败，请刷新页面重试。</div>'; return; }
 
@@ -4550,6 +4587,27 @@
         enableAutoFocus: true,
         readonly: false,
         customHandleMousewheel: false,
+        // ★ 编辑框（以及节点备注、关联线编辑、图片调整按钮）必须挂到导图容器里，不能留在
+        // document.body。原因：阅读器在 interface.js 里是「模态层」，打开时会把 .pdf-reader
+        // 之外的兄弟节点统统标成 inert —— 编辑框挂在 body 下就成了 inert 元素，双击能弹出、
+        // 却拿不到焦点，敲键盘全无反应（v3.2.3 反馈的「只能加节点、不能改文字」）。
+        customInnerElsAppendTo: host,
+        // ★ 快捷键盘（Tab 子主题 / Enter 同级 / F2 改名 / Delete 删除）默认只在
+        // 「事件目标 === document.body」或库自己的编辑框里响应。阅读器里焦点会被
+        // interface.js 收进 .pdf-reader 这个容器，事件目标既不是 body 也不在库的
+        // editNodeClassList 里，于是所有快捷键都被静默丢弃（表现：只能点按钮加节点，
+        // F2 改不了字）。这里补一条：只要事件发生在导图容器内就放行；真正落在
+        // input / textarea / 编辑框上时仍交回给浏览器，别抢用户正在打的字。
+        customCheckEnableShortcut: (event) => {
+          const target = event?.target;
+          if (!target || target === document.body) return true;
+          if (typeof target.closest !== 'function') return false;
+          // 库自己的文本编辑框（普通 / 富文本 quill）
+          if (target.closest('.smm-richtext-node-edit-wrap, .smm-node-edit-wrap')) return true;
+          // 其它输入控件：一律不抢（否则在搜索框里按 Tab / Enter 会变成加节点）
+          if (target.closest('input, textarea, select, [contenteditable="true"]')) return false;
+          return !!(host && host.contains(target));
+        },
         // 彩虹分支初始状态（后续由样式面板调 updateRainLinesConfig 切换）
         rainbowLinesConfig: { open: !!style.rainbow, colorsList: [] },
       });
@@ -4940,7 +4998,7 @@
     updatePnSendToNoteLabel();
     if (pn.noteTab === 'md') {
       renderPnMd();
-      setTimeout(() => { pn.mm?.resize?.(); applyPnPanes(); }, 30);
+      setTimeout(() => { resizePnMindIfVisible(); applyPnPanes(); }, 30);
     } else {
       // 先同步尝试建实例：容器此时通常已经可见（页签刚切完，布局是同步的）。
       // 若尺寸还没算出来，renderPnMind 会置 mindPending，再由下面的轮询补建。
@@ -4965,6 +5023,17 @@
     }
     if (attempt >= 20) return; // ~2s 还没尺寸就放弃，避免无限轮询
     setTimeout(() => waitPnMindHost(attempt + 1), 100);
+  }
+
+  /**
+   * 容器不可见时不要 resize：库会抛「容器元素el的宽高不能为0」。
+   * 切到 Markdown 页签 / 面板收起后容器宽高是 0，原来直接在 setTimeout 里调 resize，
+   * 控制台就会多一条无意义的报错。
+   */
+  function resizePnMindIfVisible() {
+    const host = pnEl('pnMindHost');
+    if (!pn.mm || !host?.clientWidth || !host?.clientHeight) return;
+    try { pn.mm.resize(); } catch (_) { /* ignore */ }
   }
 
   function pnMindActiveNode() {
@@ -5107,7 +5176,7 @@
     adoptPnPdfHost();
     await loadPnNote(pr.recordId);
     // 打开后再兜一次：刚显示的面板可能要下一帧才算好尺寸
-    setTimeout(() => { applyPnPanes(); if (pn.noteTab === 'mind') waitPnMindHost(); else pn.mm?.resize?.(); }, 60);
+    setTimeout(() => { applyPnPanes(); if (pn.noteTab === 'mind') waitPnMindHost(); else resizePnMindIfVisible(); }, 60);
   }
 
   /** 把 PDF 页面容器搬进左栏（同一份 DOM，避免重复渲染两份 PDF） */
@@ -5307,7 +5376,7 @@
       if (pnResizeTimer) clearTimeout(pnResizeTimer);
       pnResizeTimer = setTimeout(() => {
         if (pn.noteTab === 'mind') { waitPnMindHost(); schedulePnWrapWidth(); }
-        else pn.mm?.resize?.();
+        else resizePnMindIfVisible();
       }, 200);
     });
   }

@@ -60,12 +60,38 @@ dedupeCalendarEventsWithStats(...)  // 同日同标题只留一条 + 丢掉与�
 - 前端：`导入` 变成小菜单（文件 / 订阅 / 管理），订阅弹窗含列表（立即更新 / 暂停 / 取消 + 失败原因）；
   另有 10 分钟一次（以及 `visibilitychange` 时）的静默刷新，签名（事件数 + 各订阅同步时间）变了才重绘。
 
-### 四、验证
+### 四、笔记模式思维导图「改不了文字」
+
+反馈：「只能加入内容，但是无法编辑内容」。真实 Chromium 复现后定位到两个叠加的原因：
+
+| 现象 | 原因 |
+|---|---|
+| 双击能弹出编辑框，但输入无反应 | 库默认把编辑框 `appendChild` 到 `document.body`；`interface.js` 把 `.pdf-reader` 当模态层，层外元素全部 `inert`。`inert` 元素 `focus()` 无效，键盘事件进不去 |
+| F2 / Tab / Enter / Delete 全无反应 | 库的 `defaultEnableCheck` 只认「事件目标 === `document.body`」或它自己的编辑框；阅读器把焦点收进 `.pdf-reader`，事件目标不属于这两类，快捷键被静默丢弃 |
+| 改完字再按 Enter，阅读器被关掉 | 编辑结束时库只把编辑框 `display:none`，焦点掉回 `body`；`interface.js` 的下一帧守卫发现焦点在层外，把它拽到阅读器返回按钮上，Enter 正好点中它 |
+
+改动（`public/app.js`）：
+
+- `customInnerElsAppendTo: host` —— 编辑框、节点备注、关联线编辑框都挂进导图容器（层内）；
+- `customCheckEnableShortcut` —— 导图容器内的事件放行；命中 `input / textarea / select /
+  [contenteditable]` 时返回 false，别抢用户正在打的字；库自己的编辑框放行；
+- `ensurePnMindFocusable(host)` —— 容器写 `tabindex="-1"`（普通 div 的 `tabIndex` 读出来就是 -1，
+  靠它判断会漏），画布上 `pointerdown`（非输入控件）时把焦点交给容器，快捷键才有着落；
+- `focusout` 监听 + `queueMicrotask` 把焦点收回容器 —— 赶在 `interface.js` 的 rAF 之前，避免它把焦点
+  拽到返回按钮；
+- `resizePnMindIfVisible()` —— 容器隐藏（切到 Markdown 页签）时不再调 `mm.resize()`，否则库抛
+  「容器元素el的宽高不能为0」。
+
+验证（真实浏览器）：双击改名、F2 改名、Tab 加子节点后直接打字、Enter 加同级后直接打字都生效；
+Markdown 页签里的 Tab 仍只插空格（节点数不变）；控制台无报错。新增
+`test/paper-note-mind-edit.test.mjs`（6 条）作为回归护栏。
+
+### 五、验证
 
 - 新增 `test/calendar-subscription.test.mjs`（10 条）：解析（全天 / TZID / UTC / 折行）、日期解析、
   标题归一化、去重（含内置节气）、订阅地址校验、到期与失败重试、同文件重复导入、订阅整源替换、
   失败保留订阅、关掉节气显示后同名条目保留。
-- 全量 1074 条测试通过（既有 `v312-features` / `v321-reading` / `journal-favorites` 的 24 条回归在内）。
+- 全量 1080 条测试通过（既有 `v312-features` / `v321-reading` / `journal-favorites` 的 24 条回归在内）。
 - 浏览器实测：11-22 由 3 个点 → 1 个点，当天列表只剩「小雪 · 节气」；订阅本地 ICS 提示
   「已订阅，导入 1 项，跳过 1 项重复」。
 
