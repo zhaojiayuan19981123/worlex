@@ -253,7 +253,7 @@ export function collectVisionSegments(pageBlocks, { translateReferences = false 
         || (b.tag === 'REF' && translateReferences === true);
       const text = String(b.text || '').trim();
       if (!translatable || !text) return;
-      segments.push({ id: `v${pg.page}:${i}`, text });
+      segments.push({ id: `v${pg.page}:${i}`, text, tag: b.tag });
     });
   }
   return segments;

@@ -9,6 +9,135 @@
  * 这里只做纯文本处理，不依赖 DOM / 网络，方便单测覆盖。
  */
 
+// ==================== 谁和谁是「同一段话的两截」 ====================
+//
+// 这一段判据与前端 public/compare-utils.js 的 isSplitPair 是**同一套规则**：
+// 「整篇翻译」（后端批量）和「点段按需翻译」（前端单段）必须给出同样的分组，
+// 否则同一篇论文会有两套译文。改一边务必同步另一边。
+
+/** 句末（含引号 / 括号收尾）：出现就不该再接下一块 */
+const SENT_END = /[.!?。！？；;]["'”’）)\]]?\s*$/;
+/** 行尾断词连字符：`con-` 这类，接合时要把它去掉 */
+const HYPHEN_END = /[A-Za-z][-‐]$/;
+/** 可以「话没说完」的结尾：字、逗号、冒号、左括号、连字符 */
+const SOFT_END = /[A-Za-z\u3000-\u9fff,，、:：(（\-‐]$/;
+/** 下一块的起首若是这些词，说明它另起了一个板块，不是续段 */
+const BLOCK_STARTER = /^(?:abstract|key\s?words?|introduction|conclusions?|references|acknowledg|appendix|figure|fig\.|table|doi|https?:|www\.|©)/i;
+const CJK_CHAR = /[\u3000-\u9fff\uff00-\uffef]/;
+/** 不参与「跨栏续段」的块类型 */
+const NO_CONTINUE_KIND = new Set([
+  'title', 'heading', 'caption', 'reference', 'footnote', 'figure', 'table', 'formula', 'furniture',
+]);
+
+/**
+ * 两块文字是不是「同一段话被分栏 / 换页切断」。
+ *
+ * 只看文字，不看位置（位置交给 isColumnBreak）：
+ *   · 上一块话没说完（结尾不是句末标点，且落在字 / 逗号 / 连字符上）
+ *   · 下一块以小写字母或中文起头（大写 / 数字起头 = 另起一段或新板块）
+ *   · 下一块不能是 Abstract / Keywords / References 这类板块起首
+ */
+export function isSplitPair(a, b) {
+  const ta = String(a?.text ?? '').trim();
+  const tb = String(b?.text ?? '').trim();
+  if (ta.length < 24 || tb.length < 8) return false;
+  if (SENT_END.test(ta) && !HYPHEN_END.test(ta)) return false;
+  if (!HYPHEN_END.test(ta) && !SOFT_END.test(ta)) return false;
+  if (!CJK_CHAR.test(tb[0]) && !/^[a-z]/.test(tb[0])) return false;
+  if (BLOCK_STARTER.test(tb)) return false;
+  return true;
+}
+
+/**
+ * 位置上看，这两块之间是不是真的隔着一道栏缝 / 页缝。
+ *
+ * 同栏相邻的两块本来就该是两段（段内是同一块），所以**能看出同栏就不合** —— 这是
+ * 「宁可少合，不要错合」的底线。跨页允许，但只允许「下一页」。
+ * 拿不到坐标时（视觉识别的段落只有文字）只能信文字规则，返回 true：
+ * 扫描件的摘要同样会横跨两栏，这条链路不能因为「没有坐标」就完全失效。
+ */
+export function isColumnBreak(a, b) {
+  const pa = Number(a?.page) || 0;
+  const pb = Number(b?.page) || 0;
+  if (pa && pb && pb !== pa) return pb === pa + 1;
+  const ca = a?.col;
+  const cb = b?.col;
+  if (Number.isInteger(ca) && Number.isInteger(cb) && ca >= 0 && cb >= 0) return ca !== cb;
+  const ax = Number(a?.x);
+  const aw = Number(a?.width);
+  const bx = Number(b?.x);
+  if (!Number.isFinite(ax) || !Number.isFinite(aw) || !Number.isFinite(bx) || aw <= 0) return true;
+  // 下一块从上一块右边起排 → 换了一栏（同栏续行不会整体右移 0.6 个块宽）
+  return bx >= ax + aw * 0.6;
+}
+
+/** 按顺序把块分成「同一段话」的组；单块也成组（长度 1）。 */
+export function splitGroups(blocks, { maxParts = 4 } = {}) {
+  const stream = createGroupStream({ maxParts });
+  const groups = stream.push(blocks);
+  groups.push(...stream.flush());
+  return groups;
+}
+
+/**
+ * 逐块喂入、成组吐出。跨页续段需要「等下一块的第一个字」才能决定合不合，
+ * 所以尾巴那一组会压着不发 —— 调用方在页末 / 全文末调 flush()。
+ */
+export function createGroupStream({ maxParts = 4 } = {}) {
+  let tail = [];
+  const emit = (out) => { if (tail.length) { out.push(tail); tail = []; } };
+  return {
+    push(list) {
+      const out = [];
+      for (const b of Array.isArray(list) ? list : []) {
+        if (!b || b.translatable === false || NO_CONTINUE_KIND.has(b.kind)) { emit(out); continue; }
+        const prev = tail[tail.length - 1];
+        if (prev && tail.length < maxParts && isSplitPair(prev, b) && isColumnBreak(prev, b)) {
+          tail.push(b);
+          continue;
+        }
+        emit(out);
+        tail = [b];
+      }
+      return out;
+    },
+    flush() {
+      const out = [];
+      emit(out);
+      return out;
+    },
+  };
+}
+
+/**
+ * 把「整段翻译」的结果按权重分回各个成员块，直接写进 results（Map<id, 译文>）。
+ *
+ * 为什么写回同一个 Map 而不是逐块回填：下游「按块 id 取译文」的代码一行都不用改，
+ * 渲染 / 对照 / 导出全都无感。翻译失败的单元整组跳过 —— 宁可这几块显示原文，
+ * 也不要把半截译文塞进版面上。
+ *
+ * @returns {number} 实际回分的单元数
+ */
+export function distributeUnitTranslations(units, results) {
+  let done = 0;
+  for (const unit of Array.isArray(units) ? units : []) {
+    const members = Array.isArray(unit?.members) ? unit.members : [];
+    if (members.length < 2) continue;
+    const full = results?.get?.(unit.id);
+    if (!full) continue;
+    const pieces = splitTranslation(full, unit.weights);
+    members.forEach((id, i) => results.set(id, pieces[i] || ''));
+    done += 1;
+  }
+  return done;
+}
+
+/** 把一组块拼成完整句子，并给出每块的回分权重（复用 joinSplitSentence）。 */
+export function joinGroup(blocks) {
+  return joinSplitSentence((Array.isArray(blocks) ? blocks : [])
+    .map((b) => ({ text: b?.text, page: b?.page, col: b?.col })));
+}
+
 /** 把被分栏 / 换页截断的片段拼成完整句子，并返回每截的回分权重。 */
 export function joinSplitSentence(parts) {
   const list = (Array.isArray(parts) ? parts : [])
@@ -21,8 +150,8 @@ export function joinSplitSentence(parts) {
     if (!joined) { joined = p.text.trim(); continue; }
     const tail = joined.slice(-24);
     const head = p.text.trimStart();
-    // 英文断词连字符：`con-` + `stantly` → `constantly`
-    if (/[A-Za-z]-$/.test(tail) && /^[a-z]/.test(head)) {
+    // 英文断词连字符：`con-` + `stantly` → `constantly`（U+2010 也是连字符）
+    if (/[A-Za-z][-‐]$/.test(tail) && /^[a-z]/.test(head)) {
       joined = joined.slice(0, -1) + head;
     } else if (/[\u3000-\u9fff\uff00-\uffef]$/.test(tail) || /^[\u3000-\u9fff\uff00-\uffef,.;:!?）)\]】》」』]/.test(head)) {
       // 中文或行首标点：直接接，不补空格

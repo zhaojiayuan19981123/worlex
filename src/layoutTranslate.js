@@ -247,6 +247,8 @@ export function buildMarkdownFromManifest(pages) {
   const out = [];
   const stats = { text: 0, headings: 0, figures: 0, formulas: 0, tables: 0 };
   let firstTitleSeen = false;
+  // 上一段正文在 out 里的下标：跨栏 / 跨页续段要接在它后面，而不是另起一段
+  let lastBodyIdx = -1;
 
   for (const page of pages || []) {
     for (const b of page.blocks || []) {
@@ -268,17 +270,26 @@ export function buildMarkdownFromManifest(pages) {
         firstTitleSeen = true;
         out.push(`# ${body}`, '');
         stats.headings++;
+        lastBodyIdx = -1;
       } else if (b.kind === 'heading') {
         const depth = headingDepth(body, b.label);
         out.push(`${'#'.repeat(depth)} ${body}`, '');
         stats.headings++;
+        lastBodyIdx = -1;
       } else if (b.kind === 'caption') {
         out.push(`*${body}*`, '');
+        lastBodyIdx = -1;
       } else if (b.kind === 'reference') {
         out.push(`- ${body}`);
+        lastBodyIdx = -1;
+      } else if (b.unitTail && lastBodyIdx >= 0) {
+        // 这一块是「上一段被栏缝 / 页缝切断的下半截」：接回上一段，别单起一段
+        out[lastBodyIdx] = `${out[lastBodyIdx]} ${body}`;
+        stats.text++;
       } else {
         // 原文整块加粗（假设 H1–H12、粗体术语段）：译文也用粗体，别把作者的强调抹平
         out.push(b.bold ? `**${body}**` : body, '');
+        lastBodyIdx = out.length - 2;
         stats.text++;
       }
     }

@@ -66,6 +66,8 @@
 
   const SENT_END = /[.!?。！？；;]["'”’）)\]]?\s*$/;
   const CJK = /[\u3000-\u9fff\uff00-\uffef]/;
+  /** 下一块若以这些词起首，说明它另起了一个板块，不是上一段的续写 */
+  const BLOCK_STARTER = /^(?:abstract|key\s?words?|introduction|conclusions?|references|acknowledg|appendix|figure|fig\.|table|doi|https?:|www\.|©)/i;
 
   /**
    * 把被分栏 / 换页切开的相邻块拼成完整句子，返回每块的回分权重。
@@ -79,7 +81,7 @@
     let joined = '';
     for (const p of list) {
       if (!joined) { joined = p.text; continue; }
-      if (/[A-Za-z]-$/.test(joined) && /^[a-z]/.test(p.text)) joined = joined.slice(0, -1) + p.text;
+      if (/[A-Za-z][-‐]$/.test(joined) && /^[a-z]/.test(p.text)) joined = joined.slice(0, -1) + p.text;
       else if (CJK.test(joined.slice(-1)) || CJK.test(p.text[0]) || /^[,.!?;:，。！？；：）)\]】》」』]/.test(p.text)) joined += p.text;
       else joined += ' ' + p.text;
     }
@@ -89,17 +91,42 @@
     return { text: joined, items, weights: items.map((x) => x.ratio) };
   }
 
-  /** 相邻块是否属于同一句（栏底 / 页尾被截断）。 */
+  /**
+   * 相邻块是否属于同一句（栏底 / 页尾被截断）。
+   *
+   * ★ 判据与后端 src/readingSegments.js 的 isSplitPair / isColumnBreak 是同一套：
+   *   整篇翻译由后端分组，点段按需翻译由这里分组，两边必须得出同样的组，
+   *   否则同一篇论文会有两套译文。改一边务必同步另一边。
+   */
   function isSplitPair(a, b) {
     const ta = String(a?.text || '').trim();
     const tb = String(b?.text || '').trim();
-    if (!ta || !tb) return false;
-    if (SENT_END.test(ta) && !/[A-Za-z]-$/.test(ta)) return false;
-    if (/^[A-Z0-9]/.test(tb) && !CJK.test(tb[0])) return false;
+    if (ta.length < 24 || tb.length < 8) return false;
+    if (SENT_END.test(ta) && !/[A-Za-z][-‐]$/.test(ta)) return false;
+    if (!/[A-Za-z][-‐]$/.test(ta) && !/[A-Za-z\u3000-\u9fff,，、:：(（\-‐]$/.test(ta)) return false;
+    if (!CJK.test(tb[0]) && !/^[a-z]/.test(tb[0])) return false;
+    if (BLOCK_STARTER.test(tb)) return false;
+    return isColumnBreak(a, b);
+  }
+
+  /**
+   * 位置上看，两块之间是不是真隔着一道栏缝 / 页缝。
+   * 同栏相邻的两块本来就是两段（段内是同一块），所以能看出同栏就不合 —— 宁可少合，
+   * 不要错合。跨页只允许「下一页」。拿不到坐标时只能信文字规则（返回 true）。
+   */
+  function isColumnBreak(a, b) {
     const pa = Number(a?.page) || 0;
     const pb = Number(b?.page) || 0;
-    return pb === pa || pb === pa + 1;
+    if (pa && pb && pb !== pa) return pb === pa + 1;
+    const ax = Number(a?.x);
+    const aw = Number(a?.width);
+    const bx = Number(b?.x);
+    if (!Number.isFinite(ax) || !Number.isFinite(aw) || !Number.isFinite(bx) || aw <= 0) return true;
+    return bx >= ax + aw * 0.6;
   }
+
+  /** 不参与续段合并的块类型（标题 / 图注 / 参考文献各是各的段） */
+  const NO_CONTINUE = new Set(['heading', 'title', 'caption', 'reference', 'footnote', 'figure', 'table', 'formula']);
 
   /** 在按阅读顺序排列的块里，找出所有被截断的连续组（每组 2~4 块）。 */
   function splitGroups(blocks) {
@@ -110,9 +137,9 @@
       cur = [];
     };
     for (const b of Array.isArray(blocks) ? blocks : []) {
-      if (!b?.translatable || b.kind === 'heading' || b.kind === 'title') { flush(); continue; }
+      if (!b?.translatable || NO_CONTINUE.has(b.kind)) { flush(); continue; }
       const prev = cur[cur.length - 1];
-      if (prev && isSplitPair(prev, b) && cur.length < 4) cur.push(b);
+      if (prev && cur.length < 4 && isSplitPair(prev, b)) cur.push(b);
       else { flush(); cur = [b]; }
     }
     flush();

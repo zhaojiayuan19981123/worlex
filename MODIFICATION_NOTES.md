@@ -1,3 +1,77 @@
+## v3.2.4：一句话被版面切成两截时，整段送翻译再按比例回分（2026-11-30）
+
+### 需求
+
+「这两段明明是一段话，但是由于版面识别，将其识别成了两段话，所以翻译的时候也有了错误」——
+截图是 Springer 首页：左栏末尾 `…through cost re-`，右栏开头 `duction and revenue enhancement…`，
+红框标出的两块其实是同一个 Abstract。
+
+### 一、根因：翻译是按块送的，版面是按块切的
+
+`analyzePdf` / 版面模型给的是「块」，一整段话横跨栏缝时必然是两块。而翻译管线的投递单位就是块：
+
+```js
+// src/pdfTranslate/index.js（改前）
+allSegs.push({ id: block.id, text: block.text, block });
+feedTranslate(allSegs);
+```
+
+于是引擎收到两个半句：上半截没有句号、下半截从 `duction` 起头。逐块回填之后，阅读器里就是
+「一段没说完的话 + 一段看不懂的话」。
+
+前端其实早就有一套拼句工具（`public/compare-utils.js` 的 `isSplitPair` / `joinParts` /
+`splitByWeights`），但它**只服务于「点段按需翻译」**——整篇翻译走的是后端，从来没有分过组。
+这就是「整篇翻出来的摘要是断的、点一下那一段反而通顺」的原因。
+
+### 二、改法：分组只影响「发请求的单位」，不影响版面
+
+`src/readingSegments.js` 补上后端这一半（与前端同一套判据，注释里互相点名）：
+
+| 函数 | 作用 |
+| --- | --- |
+| `isSplitPair(a, b)` | 文字判据：上一块话没说完（结尾是字 / 逗号 / 连字符，不是句末标点）+ 下一块小写或中文起头 + 不是 Abstract / Keywords / References 这类板块起首 |
+| `isColumnBreak(a, b)` | 位置判据：跨页只认「下一页」；同页要求下一块整体右移到上一块右侧 0.6 个块宽以外（= 换了栏）。**能看出同栏就不合**；拿不到坐标（视觉段）时放行 |
+| `createGroupStream()` | 逐块喂、成组吐。跨页续段要等下一块的第一个字才能定，所以尾巴那一组压着不发，页末 / 全文末 `flush()` |
+| `joinGroup(blocks)` | 复用 `joinSplitSentence`：连字符接合（`cost re-` + `duction` → `cost reduction`），中文不补空格，权重按原文长度 |
+
+`index.js` 里把「投递原始块」换成「投递单元」：
+
+```js
+const stream = createGroupStream();
+const seg = { id: group[0].id, text: joinGroup(group).text };   // 整段一次送翻译
+// 拿到译文后
+const pieces = splitTranslation(map.get(unit.id), unit.weights);
+unit.members.forEach((id, i) => map.set(id, pieces[i] || ''));   // 分回各块
+```
+
+三个关键点：
+
+1. **单元 id 取第一个成员的 id**，回分的切片直接写回同一个 `map` —— 下面「按块 id 回填」的循环
+   一行都不用改，渲染 / 对齐 / 导出的下游全部无感。
+2. **尾巴必须 `flush()`**：最后一组永远等不到「下一块」，不 flush 就会静默丢掉一段。
+3. **视觉路径复用块对象**（`v{页}:{序号}` 反查 `page.blocks[i]`），把 `unitTail` 标记留在块上，
+   Markdown 组装才能把上下半截接回同一段。
+
+不合并的三种情形都是硬条件：上一块以 `./?/;` 收尾；下一块大写或数字起头；同栏相邻。
+理由写在代码注释里——宁可少合，也不要把两段不相关的话粘成一段。
+
+### 三、三处顺带对齐
+
+- `buildMarkdownFromManifest()`：`unitTail` 的块接回上一段（`upper + ' ' + lower`），
+  全文译文的 Markdown 里不再多出一个断开的段落；
+- `public/compare-utils.js`：`isSplitPair` 补上同样的长度 / 板板块起首 / 栏缝判据，
+  免得「整篇翻译对了、点一下重译又断了」；
+- 视觉识别段（没有坐标）只按文字 + 换页判断，扫描件的跨栏摘要也能合上。
+
+### 四、验证
+
+- 新增 `test/split-paragraph.test.mjs`（10 条）：跨栏判定、连字符接合、句末 / 大写 / 同栏三种不合并、
+  跨页上限、流式分组与 flush、整段译文按比例回分、Markdown 接回同一段、前后端判据一致。
+- 合成双栏 PDF（pdf-lib 画出两栏 + 摘要跨栏）走真实 `analyzePdf`：左栏末块与右栏首块被合成一组，
+  拼接结果 `…through cost reduction and revenue enhancement…`；
+  单栏真实论文 15 页 600+ 块零误合。
+- 全量 1091 条测试通过。
+
 ## v3.2.3：两栏缩放按钮外观一致 + 日历去重与订阅自动更新（2026-11-30）
 
 ### 需求

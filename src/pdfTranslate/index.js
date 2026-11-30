@@ -30,11 +30,23 @@ import {
 } from '../layoutTranslate.js';
 // 版面块的字重（原文加粗 → 译文加粗）：版面模型不给，从 PDF 字体名里扫
 import { boldMapFor } from '../layoutBold.js';
+// 「被分栏 / 换页切断的同一段话」→ 一个翻译单元：整段送引擎，译文再按原比例分回各处。
+// 与前端 public/compare-utils.js 用的是同一套判据（那边负责「点段按需翻译」）。
+import { createGroupStream, joinGroup, distributeUnitTranslations } from '../readingSegments.js';
 
 export { TARGET_LANGS, parseGlossary, describeFont, downloadCjkFont, platformFontHint };
 
 const MAX_LOGS = 400;
 const HISTORY_LIMIT = 60;
+
+/**
+ * 视觉段的标签 → 翻译管线认识的块类型。
+ * 只用于「能不能当续段合并」：标题 / 图注不该被卷进上一段的续写。
+ */
+const VISION_KIND = {
+  TITLE: 'title', H1: 'heading', H2: 'heading', H3: 'heading', H4: 'heading', SEC: 'heading',
+  CAP: 'caption', REF: 'reference',
+};
 
 export const DEFAULT_PDF_TRANSLATE_OPTIONS = {
   engine: 'auto',          // auto(跟随划词设置) | llm | deepl
@@ -697,7 +709,44 @@ export class PdfTranslateService extends EventEmitter {
       return p;
     };
 
-    /** 投递入口：攒批后择机真发；返回 null 表示「已收下，稍后一起发」 */
+    /**
+     * 把「按阅读顺序的一块」整理成翻译单元。
+     *
+     * 论文里一句话经常在栏底 / 页尾被版面切断（Springer 首页的 Abstract 就是典型：
+     * 左栏末行 "…total profits through cost re-"、右栏首行 "duction and revenue…"）。
+     * 版面识别给出的是**两块**，若按块分别翻译，引擎看到的是两个半句，译文必然错。
+     * 这里把它们拼成一句送翻译，拿到译文再按原文长度比例（joinGroup 的 weights）
+     * 分回各自的块 —— 版面和块 id 一个都不动，前端照旧按块铺译文。
+     *
+     * 判据（与 compare-utils.js 一致）：上一块话没说完 + 下一块小写起头 + 中间隔着
+     * 一道栏缝或页缝。同栏相邻的两块本来就是两段，绝不合并。
+     */
+    const unitStream = createGroupStream();
+    const units = [];   // 需要「翻译后回分」的单元（成员 >= 2）
+
+    /** 给分组补上位置信息：版面路径用归一化坐标，文本层路径用 column */
+    const unitBlock = (block, page) => {
+      if (block.page == null) block.page = Number(page?.page || page?.index) || 0;
+      if (block.col == null && Number.isInteger(block.column)) block.col = block.column;
+      if (block.x == null && Number.isFinite(block.x0) && Number.isFinite(block.x1)) {
+        const W = Number(page?.width) || 1;
+        block.x = block.x0 / W;
+        block.width = (block.x1 - block.x0) / W;
+      }
+      return block;
+    };
+
+    /** 一组块 → 一个翻译段（多块时登记回分权重） */
+    const toUnit = (group) => {
+      const first = group[0];
+      if (group.length < 2) return { id: first.id, text: first.text };
+      const joined = joinGroup(group);
+      units.push({ id: first.id, members: group.map((b) => b.id), weights: joined.weights });
+      group.forEach((b, i) => { b.unitTail = i > 0; });
+      return { id: first.id, text: joined.text };
+    };
+
+    /** 攒批投递入口：把一批新收集到的段送去翻译（流水线里的「投递」动作）。 */
     const feedTranslate = (newSegments) => {
       if (!newSegments.length) return null;
       segments.push(...newSegments);
@@ -719,6 +768,22 @@ export class PdfTranslateService extends EventEmitter {
       }
     };
 
+    /**
+     * 喂入一页（或一批）块：按阅读顺序切成翻译单元后投递。
+     *
+     * 版面模型给的块已经是阅读顺序；文本层的块是「自上而下、同高从左到右」排的，
+     * 双栏页会左右交错，直接按数组顺序分组永远接不上栏底那句话，所以这里先按
+     * 栏序（通栏 → 左栏 → 右栏）重排。重排只影响「发请求的顺序」，块的 id 与坐标不动。
+     */
+    const feedBlocks = (blocks, page) => {
+      const list = Array.isArray(blocks) ? blocks.slice() : [];
+      if (layout?.source !== 'manifest') {
+        list.sort((a, b) => (Number(a?.column) - Number(b?.column)) || ((b?.y1 || 0) - (a?.y1 || 0)));
+      }
+      const segs = unitStream.push(list.filter((b) => b && b.translatable).map((b) => unitBlock(b, page))).map(toUnit);
+      if (segs.length) feedTranslate(segs);
+    };
+
     let missingLayoutPages = [];
 
     if (useVision) {
@@ -730,7 +795,18 @@ export class PdfTranslateService extends EventEmitter {
           if (page.missing) return; // 失败页留给文本层兜底，阶段末尾统一投递
           const segs = collectVisionSegments([page], { translateReferences: options.translateReferences });
           visionSegments.push(...segs);
-          feedTranslate(segs);
+          // 直接复用视觉块对象：分组时打的 unitTail 标记要留在块上，Markdown 组装才接得回去
+          const blocks = segs.map((s) => {
+            const m = /^v\d+:(\d+)$/.exec(s.id);
+            const block = m ? page.blocks?.[Number(m[1])] : null;
+            if (!block) return { id: s.id, text: s.text, page: page.page, kind: 'body' };
+            block.id = s.id;
+            block.page = page.page;
+            block.kind = VISION_KIND[s.tag] || 'body';
+            return block;
+          });
+          // 视觉段没有坐标，只按「上一块没说完 + 下一块小写起头 + 换页」判续段
+          feedBlocks(blocks, null);
         },
       });
 
@@ -743,25 +819,13 @@ export class PdfTranslateService extends EventEmitter {
       if (missingLayoutPages.length) {
         this.log(job, `${missingLayoutPages.length} 页将由文本层兜底（视觉识别不可用或页面截图缺失）`);
       }
-      const tailSegs = [];
-      for (const page of missingLayoutPages) {
-        for (const block of page.blocks) {
-          if (!block.translatable) continue;
-          tailSegs.push({ id: block.id, text: block.text, block });
-        }
-      }
-      feedTranslate(tailSegs);
+      for (const page of missingLayoutPages) feedBlocks(page.blocks, page);
     } else {
       // 纯文本层路径：没有识别阶段可重叠，一次性投递
-      const allSegs = [];
-      for (const page of (layout?.pages || [])) {
-        for (const block of page.blocks) {
-          if (!block.translatable) continue;
-          allSegs.push({ id: block.id, text: block.text, block });
-        }
-      }
-      feedTranslate(allSegs);
+      for (const page of (layout?.pages || [])) feedBlocks(page.blocks, page);
     }
+    // 尾巴那一组要等「下一块」才能决定合不合；全文读完了，直接结案
+    for (const group of unitStream.flush()) feedTranslate([toUnit(group)]);
 
     // 流水线收尾：等所有在飞的翻译批次落地，再往下走渲染
     await drainTranslate();
@@ -773,6 +837,14 @@ export class PdfTranslateService extends EventEmitter {
     const map = mergedMap;
     const failures = mergedFailures;
     const stats = mergedStats;
+
+    // 分段回写：跨栏 / 跨页续段是「整段送去翻、按原文比例分回」，这里把整段译文切成
+    // 各块应得的那一截，写回同一个 map —— 下面按块 id 回填的循环一行都不用改。
+    const redistributed = distributeUnitTranslations(units, map);
+    if (redistributed) {
+      this.log(job, `${redistributed} 处被分栏 / 换页切断的段落，已整段翻译后按原文比例回分`);
+    }
+
     // 同一段原文在多个批次中出现时，去重缓存同样生效（cache 是跨批共用的），
     // 这里只把各批的 cacheHits 累加，可能略高于「全量去重」的理论值，属可接受的估算。
     job.stats = job.stats || {};
