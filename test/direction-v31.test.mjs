@@ -182,7 +182,7 @@ test('HTTP：PATCH 保存专业，分析时送进提示词并落到报告记录'
     await fetch(`${ctx.base}/api/direction/session/${id}`, {
       method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ major: '金融科技' }),
     });
-    const started = await (await post('/api/direction/analyze', { sessionId: id, paperIds: [search.session.papers[0].id], mode: 'gap' })).json();
+    const started = await (await post('/api/direction/analyze', { sessionId: id, paperIds: [search.session.papers[0].id], mode: 'gap', allowAbstractTransfer: true })).json();
     assert.equal(started.major, '金融科技');
     for (let i = 0; i < 30; i += 1) {
       const job = await (await fetch(`${ctx.base}/api/direction/job/${started.jobId}`)).json();

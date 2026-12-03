@@ -4,6 +4,7 @@
 // 覆盖用户路径：填主题检索 → 会话落盘 → 勾选 → 后台分析 → 轮询拿报告 → 导出 / 删除。
 // 上游一律注入，不联网，跑得快也能断言请求形状。
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -64,10 +65,15 @@ function work(i, title) {
 }
 
 /** 假模型：按 SSE 逐块吐 JSON，onDelta 能拿到增量（模拟真实流式） */
-function fakeModel({ fail = false, text = JSON.stringify(REPORT) } = {}) {
+function fakeModel({ fail = false, pause = false, text = JSON.stringify(REPORT) } = {}) {
   const calls = [];
-  const fetchModelCompletion = async (profile, payload) => {
-    calls.push({ profile, payload });
+  const fetchModelCompletion = async (profile, payload, opts) => {
+    calls.push({ profile, payload, opts });
+    const finish = opts?.onRequest?.({ url: 'https://user:password@model.example/secret-path?api_key=secret-query', format: 'chat', model: profile.model });
+    if (pause) {
+      await new Promise((_, reject) => opts.signal.addEventListener('abort', () => reject(opts.signal.reason), { once: true }));
+    }
+    finish?.(fail ? 'error' : 'done', fail ? 'HTTP 500' : 'HTTP 200');
     const chunks = [];
     for (let i = 0; i < text.length; i += 120) {
       const piece = text.slice(i, i + 120);
@@ -124,6 +130,8 @@ async function setup(options = {}) {
   const searchCalls = [];
   const fetchImpl = async (url) => {
     searchCalls.push(url);
+    if (options.waitForSearch) await options.waitForSearch;
+    if (options.failSearch) return { ok: false, status: 429, text: async () => 'rate limited' };
     const payload = {
       meta: { count: 128 },
       results: [work(1, 'Graph cold start'), work(2, 'Cross-domain GNN')],
@@ -180,7 +188,10 @@ test('检索 → 落盘 → 勾选 → 分析 → 轮询 → 导出 → 删除 �
     assert.equal((await patchRes.json()).session.selectedCount, 2);
 
     // 3) 分析
-    const analyzeRes = await postJson(ctx.base, '/api/direction/analyze', { sessionId, mode: 'both' });
+    const withoutConsent = await postJson(ctx.base, '/api/direction/analyze', { sessionId, mode: 'both' });
+    assert.equal(withoutConsent.status, 400);
+    assert.equal(ctx.model.calls.length, 0);
+    const analyzeRes = await postJson(ctx.base, '/api/direction/analyze', { sessionId, mode: 'both', allowAbstractTransfer: true });
     assert.equal(analyzeRes.status, 200);
     const { jobId } = await analyzeRes.json();
     assert.ok(jobId);
@@ -196,6 +207,10 @@ test('检索 → 落盘 → 勾选 → 分析 → 轮询 → 导出 → 删除 �
     assert.equal(job.paperCount, 2);
     assert.equal(job.analysis.gaps.length, 3);
     assert.equal(job.analysis.directions.length, 3);
+    assert.equal(ctx.model.calls[0].opts.singleProvider, true);
+    assert.ok(job.events.some((event) => event.resource === 'https://model.example/…/chat/completions'));
+    assert.doesNotMatch(JSON.stringify(job.events), /secret-|password|word39/);
+    assert.ok(search.session.searchTrace.some((event) => event.tool === '本地统计' && event.result.includes('2023：2')));
     // 模型收到的 prompt 里两篇都编了号
     const prompt = ctx.model.calls[0].payload.messages[1].content;
     assert.match(prompt, /【1】Graph cold start/);
@@ -206,6 +221,7 @@ test('检索 → 落盘 → 勾选 → 分析 → 轮询 → 导出 → 删除 �
     assert.equal(sessionRes.session.analyses.length, 1);
     assert.equal(sessionRes.session.analyses[0].analysis.gaps.length, 3);
     assert.equal(sessionRes.session.analyses[0].paperIds.length, 2);
+    assert.ok(sessionRes.session.analyses[0].trace.some((event) => event.action === '保存分析报告' && event.status === 'done'));
 
     // 6) Markdown 导出（预览 + 存进笔记）
     const md = await (await fetch(`${ctx.base}/api/direction/markdown/${sessionId}`)).json();
@@ -292,7 +308,7 @@ test('模型报错时任务状态是 error 且带原因，不会假装成功', a
       topics: [{ name: 'A', keywords: 'graph' }], filters: DEFAULT_FILTERS,
     })).json();
     const ids = search.session.papers.map((p) => p.id);
-    const { jobId } = await (await postJson(ctx.base, '/api/direction/analyze', { sessionId: search.session.id, paperIds: ids })).json();
+    const { jobId } = await (await postJson(ctx.base, '/api/direction/analyze', { sessionId: search.session.id, paperIds: ids, allowAbstractTransfer: true })).json();
     let job = null;
     for (let i = 0; i < 60; i += 1) {
       job = await (await fetch(`${ctx.base}/api/direction/job/${jobId}`)).json();
@@ -316,7 +332,7 @@ test('模型输出被截断时能救回一部分，解析不出则报错而不�
       topics: [{ name: 'A', keywords: 'graph' }], filters: DEFAULT_FILTERS,
     })).json();
     const ids = search.session.papers.map((p) => p.id);
-    const { jobId } = await (await postJson(ctx.base, '/api/direction/analyze', { sessionId: search.session.id, paperIds: ids })).json();
+    const { jobId } = await (await postJson(ctx.base, '/api/direction/analyze', { sessionId: search.session.id, paperIds: ids, allowAbstractTransfer: true })).json();
     let job = null;
     for (let i = 0; i < 60; i += 1) {
       job = await (await fetch(`${ctx.base}/api/direction/job/${jobId}`)).json();
@@ -331,19 +347,52 @@ test('模型输出被截断时能救回一部分，解析不出则报错而不�
 });
 
 test('取消任务后状态立刻结束，轮询不会一直转', async () => {
-  const ctx = await setup();
+  const ctx = await setup({ model: { pause: true } });
   try {
     const search = await (await postJson(ctx.base, '/api/direction/search', {
       topics: [{ name: 'A', keywords: 'graph' }], filters: DEFAULT_FILTERS,
     })).json();
     const ids = search.session.papers.map((p) => p.id);
-    const { jobId } = await (await postJson(ctx.base, '/api/direction/analyze', { sessionId: search.session.id, paperIds: ids })).json();
+    const { jobId } = await (await postJson(ctx.base, '/api/direction/analyze', { sessionId: search.session.id, paperIds: ids, allowAbstractTransfer: true })).json();
     const cancelRes = await postJson(ctx.base, `/api/direction/job/${jobId}/cancel`, {});
     assert.equal(cancelRes.status, 200);
     const job = await (await fetch(`${ctx.base}/api/direction/job/${jobId}`)).json();
-    assert.ok(['error', 'done'].includes(job.status));
-    assert.match(job.error || '已取消', /取消|完成/);
+    assert.equal(job.status, 'cancelled');
+    assert.match(job.error, /取消/);
+    assert.ok(job.events.some((event) => event.status === 'cancelled'));
+    const session = await (await fetch(`${ctx.base}/api/direction/session/${search.session.id}`)).json();
+    assert.equal(session.session.analyses.length, 0);
   } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('检索等待上游时实时可见，并保留失败状态与 HTTP 状态码', async () => {
+  let release;
+  const waitForSearch = new Promise((resolve) => { release = resolve; });
+  const ctx = await setup({ waitForSearch, failSearch: true });
+  try {
+    const id = randomUUID();
+    const request = postJson(ctx.base, '/api/direction/search', {
+      traceId: id, mailto: 'private@example.org', topics: [{ name: 'A', keywords: 'graph' }],
+    });
+    const poll = async () => (await fetch(`${ctx.base}/api/direction/search-trace/${id}`)).json();
+    let live;
+    for (let i = 0; i < 20; i += 1) {
+      live = await poll();
+      if (live.events?.length) break;
+      await sleep(20);
+    }
+    assert.equal(live.status, 'running');
+    assert.ok(live.events.some((event) => event.tool === 'OpenAlex' && event.status === 'running'));
+    release();
+    assert.equal((await request).status, 502);
+    const failed = await poll();
+    assert.equal(failed.status, 'error');
+    assert.ok(failed.events.some((event) => event.status === 'error' && event.result === 'HTTP 429'));
+    assert.doesNotMatch(JSON.stringify(failed), /private@example/);
+  } finally {
+    release();
     await ctx.cleanup();
   }
 });

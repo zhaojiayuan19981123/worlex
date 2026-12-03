@@ -68,6 +68,10 @@
     tab: 'papers',
     busy: '',
     job: null,
+    liveTrace: null,
+    sideTraces: new Map(),
+    csvSummary: null,
+    csvBusy: false,
     pollTimer: null,
     selection: new Set(),
     expanded: new Set(),
@@ -79,6 +83,7 @@
     translateEngine: localStorage.getItem(TRANSLATE_ENGINE_KEY) || '',
     major: localStorage.getItem(MAJOR_KEY) || '',
     translateJobId: '',
+    translateSessionId: '',
     translateTimer: null,
     engines: [],
     vizTab: 'wordcloud',
@@ -122,6 +127,8 @@
             <div class="dir-side-title">检索条件</div>
             <select class="dir-history" data-dir="history" title="历史检索"><option value="">历史检索…</option></select>
           </div>
+          <label class="dir-template-label" for="dir-research-template">拟研究方向</label>
+          <select id="dir-research-template" class="dir-select dir-template" data-dir="template"><option value="">选择研究模板…</option></select>
           <div class="dir-topics" data-dir-topics></div>
           <button class="btn btn-sm dir-add-topic" data-dir="add-topic">＋ 添加主题</button>
           <div class="dir-adv">
@@ -161,7 +168,6 @@
               <button class="dir-link" data-dir="jump-baidu">百度学术</button>
               <button class="dir-link" data-dir="jump-xmol">X-MOL</button>
             </div>
-            <div class="dir-source-note">检索走 OpenAlex（免密钥、带摘要与引用数）。百度学术 / X-MOL 需要登录与人机验证，服务端取不到，只能一键跳转由浏览器打开。</div>
           </div>
         </aside>
 
@@ -170,6 +176,8 @@
             <div class="seg-tabs dir-tabs">
               <button class="seg-tab active" data-dirtab="papers">候选文献 <span class="dir-count" data-dir-count>0</span></button>
               <button class="seg-tab" data-dirtab="report">分析报告</button>
+              <button class="seg-tab" data-dirtab="trace">执行记录</button>
+              <button class="seg-tab" data-dirtab="data">数据分析</button>
             </div>
             <div class="tb-spacer"></div>
             <label class="dir-inline-check dir-all"><input type="checkbox" data-dir="select-all"> 全选（前50）</label>
@@ -195,6 +203,14 @@
           <div class="dir-banner hidden" data-dir-banner></div>
           <div class="dir-pane" data-dirpane="papers"></div>
           <div class="dir-pane hidden" data-dirpane="report"></div>
+          <div class="dir-pane hidden" data-dirpane="trace"></div>
+          <div class="dir-pane hidden" data-dirpane="data">
+            <div class="dir-data">
+              <label class="dir-template-label" for="dir-csv">本地 CSV（UTF-8，最大 2 MiB）</label>
+              <input id="dir-csv" type="file" accept=".csv,text/csv" data-dir="csv">
+              <div data-dir-data-summary></div>
+            </div>
+          </div>
         </main>
       </div>`;
   }
@@ -240,12 +256,14 @@
       if (name === 'copy-md') { copyMarkdown(); return; }
       if (name === 'open-paper') { focusPaper(Number(action.dataset.index)); return; }
       if (name === 'switch-report') { S.reportId = action.dataset.recordId || ''; S.tab = 'report'; render(); return; }
-      if (name === 'new-search') { S.session = null; S.selection.clear(); S.tab = 'papers'; render(); return; }
+      if (name === 'new-search' && !S.busy) { S.session = null; S.liveTrace = null; S.selection.clear(); S.tab = 'papers'; render(); return; }
       return;
     }
 
     const paper = event.target.closest('[data-paper-id]');
     if (paper) {
+      const link = event.target.closest('a[target="_blank"]');
+      if (link && !event.defaultPrevented) recordBrowserOpen(link.href);
       const box = paper.querySelector('input[type="checkbox"]');
       // 点摘要「展开」与点外链不该顺手切换勾选
       if (event.target.closest('a, .dir-abs-toggle')) return;
@@ -259,8 +277,24 @@
 
   function onChange(event) {
     const target = event.target;
+    if (target.matches('[data-dir="csv"]')) {
+      if (target.files?.[0]) profileCsv(target.files[0]);
+      target.value = '';
+      return;
+    }
+    if (target.matches('[data-dir="template"]')) {
+      const template = S.meta?.researchTemplates?.find((item) => item.id === target.value);
+      target.value = '';
+      if (!template) return;
+      if (currentTopics().length && !window.confirm('用此模板替换当前编辑区的检索主题？历史记录不会立即更改。')) return;
+      S.topics = template.topics.map((topic) => ({ ...topic }));
+      renderTopics();
+      return;
+    }
     if (target.matches('[data-dir="history"]')) {
+      if (S.busy) return;
       const id = target.value;
+      S.liveTrace = null;
       if (id) loadSession(id);
       return;
     }
@@ -429,18 +463,36 @@
     if (!need.length || S.rankLoading) return;
     need.forEach((p) => { S.ranks[p.id] = { pending: true, items: [], summary: '' }; });
     S.rankLoading = true;
+    const ranks = S.ranks;
+    const sessionId = S.session?.id || '';
+    const traceId = crypto.randomUUID?.();
+    const key = `rank-${traceId || Date.now()}`;
+    const label = '候选期刊等级';
+    let waiting = true;
+    let timer;
+    const poll = async () => {
+      try {
+        const snapshot = await api(`/api/direction/search-trace/${encodeURIComponent(traceId)}`);
+        if (waiting) updateSideTrace(key, label, snapshot.events || [], sessionId);
+      } catch { /* The POST also carries the final result. */ }
+      if (waiting) timer = setTimeout(poll, 800);
+    };
+    if (traceId) timer = setTimeout(poll, 250);
     try {
       const data = await api('/api/direction/ranks', {
         method: 'POST',
-        body: { papers: need.map((p) => ({ id: p.id, venue: p.venue, isCore: p.isCore })) },
+        body: { traceId, papers: need.map((p) => ({ id: p.id, venue: p.venue, isCore: p.isCore })) },
       });
-      Object.assign(S.ranks, data.byId || {});
-      S.rankNote = data.note || '';
+      updateSideTrace(key, label, data.events || [], sessionId);
+      Object.assign(ranks, data.byId || {});
+      if (S.ranks === ranks) S.rankNote = data.note || '';
     } catch (e) {
-      need.forEach((p) => { S.ranks[p.id] = { items: [], summary: '等级查询失败' }; });
+      need.forEach((p) => { ranks[p.id] = { items: [], summary: '等级查询失败' }; });
     } finally {
+      waiting = false;
+      clearTimeout(timer);
       S.rankLoading = false;
-      renderPapers();
+      if (S.tab === 'papers') renderPapers();
     }
   }
 
@@ -449,6 +501,9 @@
   function render() {
     if (!S.root) return;
     renderTopics();
+    const templates = $('[data-dir="template"]');
+    if (templates) templates.innerHTML = '<option value="">选择研究模板…</option>' + (S.meta?.researchTemplates || []).map((item) =>
+      `<option value="${esc(item.id)}">${esc(item.label)}</option>`).join('');
     renderFilters();
     renderHistory();
     renderLinks();
@@ -509,6 +564,16 @@
       ? `https://xueshu.baidu.com/s?wd=${encodeURIComponent(q)}`
       : `https://www.x-mol.com/paper/search/q?option=${encodeURIComponent(q)}`;
     window.open(url, '_blank', 'noopener');
+    recordBrowserOpen(url);
+  }
+
+  function recordBrowserOpen(url) {
+    if (!safeUrl(url)) return;
+    const at = Date.now();
+    updateSideTrace(`browser-${at}`, '浏览器跳转', [{
+      at, tool: '浏览器', action: '发起外部链接跳转', resource: new URL(url).origin,
+      result: '已交给浏览器，页面加载结果未知', status: 'handedOff',
+    }]);
   }
 
   function renderHead() {
@@ -535,18 +600,20 @@
     const cancel = $('[data-dir="cancel"]');
     const running = S.job?.status === 'running';
     if (run) {
-      run.disabled = running || S.busy === 'search';
+      run.disabled = running || Boolean(S.busy);
       run.textContent = running ? '分析中…' : '开始分析';
     }
     // 跑长任务时才露出「取消」：本地 7B 模型能跑两三分钟，没有取消口子只能等
     if (cancel) cancel.classList.toggle('hidden', !running);
     const searchBtn = $('[data-dir="search"]');
     if (searchBtn) {
-      searchBtn.disabled = S.busy === 'search';
+      searchBtn.disabled = Boolean(S.busy);
       searchBtn.textContent = S.busy === 'search' ? '检索中…' : '检索文献';
     }
     const modelRow = $('.dir-model-row');
     if (modelRow) modelRow.classList.toggle('hidden', false);
+    const history = $('[data-dir="history"]');
+    if (history) history.disabled = Boolean(S.busy);
   }
 
   function setTab(tab) {
@@ -558,7 +625,101 @@
   function renderPane() {
     setTab(S.tab);
     if (S.tab === 'papers') renderPapers();
-    else renderReport();
+    else if (S.tab === 'report') renderReport();
+    else if (S.tab === 'data') renderCsv();
+    else renderTrace();
+  }
+
+  function updateSideTrace(key, label, events, sessionId = S.session?.id || '') {
+    S.sideTraces.set(key, { label, events, sessionId });
+    if (S.sideTraces.size > 16) S.sideTraces.delete(S.sideTraces.keys().next().value);
+    if (S.tab === 'trace') renderTrace();
+  }
+
+  function renderTrace() {
+    const pane = $('[data-dirpane="trace"]');
+    if (!pane) return;
+    const labels = { running: '运行中', done: '完成', error: '失败', partial: '部分完成', skipped: '跳过', cached: '缓存', cancelled: '已取消', handedOff: '已交接' };
+    const renderEvents = (events) => `<ol class="dir-trace-list">${events.map((event) => {
+      const status = labels[event.status] || '未知';
+      const time = new Date(event.at).toLocaleTimeString('zh-CN');
+      const elapsed = Number.isFinite(event.elapsedMs) ? ` · ${event.elapsedMs} ms` : '';
+      return `<li class="dir-trace-step"><time>${esc(time)}</time>
+        <div><strong>${esc(event.action)}</strong><div class="dir-trace-meta">${esc(event.tool)}${event.resource ? ` · ${esc(event.resource)}` : ''}</div>
+        ${event.result ? `<div>${esc(event.result)}</div>` : ''}</div>
+        <span class="dir-trace-status" data-status="${esc(event.status)}">${esc(status + elapsed)}</span></li>`;
+    }).join('')}</ol>`;
+    const groups = [];
+    if (S.liveTrace?.events?.length) groups.push([S.liveTrace.label, S.liveTrace.events]);
+    if (S.session?.searchTrace?.length && S.liveTrace?.kind !== 'search') groups.push(['最近一次已保存检索', S.session.searchTrace]);
+    for (const { label, events, sessionId } of [...S.sideTraces.values()].reverse()) {
+      if (events.length && (sessionId === null || sessionId === (S.session?.id || ''))) groups.push([label, events]);
+    }
+    for (const record of S.session?.analyses || []) {
+      if (record.trace?.length && record.id !== S.liveTrace?.recordId) groups.push([`分析报告 · ${record.model || '所选模型'} · ${new Date(record.createdAt).toLocaleString('zh-CN')}`, record.trace]);
+    }
+    const html = groups.map(([title, events]) => `<section class="dir-trace-group"><h3>${esc(title)}</h3>${renderEvents(events)}</section>`).join('')
+      || '<div class="dir-trace-empty">暂无执行记录</div>';
+    if (pane._traceHtml !== html) { pane.innerHTML = html; pane._traceHtml = html; }
+  }
+
+  async function profileCsv(file) {
+    if (S.csvBusy) return;
+    if (!/\.csv$/i.test(file.name) || file.size > 2 * 1024 * 1024) {
+      toast('请选择不超过 2 MiB 的 CSV 文件', 'error');
+      return;
+    }
+    S.csvBusy = true;
+    S.csvSummary = null;
+    const at = Date.now();
+    const label = '本地 CSV 分析';
+    const key = `csv-${at}`;
+    const step = { at, tool: '浏览器文件接口', action: '读取用户选定的文件', resource: file.name, status: 'running' };
+    const events = [step];
+    const update = () => updateSideTrace(key, label, events, null);
+    update();
+    renderCsv();
+    try {
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
+      Object.assign(step, { status: 'done', elapsedMs: Date.now() - at, result: `读取 ${file.size} 字节` });
+      const local = { at: Date.now(), tool: 'Worlex', action: '调用本地统计接口', resource: 'POST /api/direction/data-profile', status: 'running' };
+      events.push(local);
+      update();
+      const response = await fetch('/api/direction/data-profile', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: file.name, text }),
+      });
+      const data = await response.json();
+      Object.assign(local, { status: response.ok ? 'done' : 'error', elapsedMs: Date.now() - local.at, result: `HTTP ${response.status}` });
+      events.push(...(data.events || []));
+      update();
+      if (!response.ok) throw new Error(data.error || 'CSV 统计失败');
+      S.csvSummary = data.summary;
+    } catch (error) {
+      if (step.status === 'running') {
+        Object.assign(step, { status: 'error', elapsedMs: Date.now() - at, result: '无法读取文件或文件不是 UTF-8' });
+      }
+      const pending = events.find((event) => event.status === 'running');
+      if (pending) Object.assign(pending, { status: 'error', elapsedMs: Date.now() - pending.at, result: '未收到可解析的本机响应' });
+      update();
+      toast(error.message, 'error');
+    } finally {
+      S.csvBusy = false;
+      renderCsv();
+    }
+  }
+
+  function renderCsv() {
+    const box = $('[data-dir-data-summary]');
+    if (!box) return;
+    const input = $('[data-dir="csv"]');
+    if (input) input.disabled = S.csvBusy;
+    const summary = S.csvSummary;
+    if (!summary) { box.textContent = S.csvBusy ? '正在统计…' : ''; return; }
+    const number = (value) => Number.isFinite(value) ? value.toLocaleString('zh-CN', { maximumSignificantDigits: 8 }) : '—';
+    box.innerHTML = `<p>${summary.rows} 行 · ${summary.columns.length} 列</p><div class="dir-data-scroll"><table>
+      <thead><tr><th>列名</th><th>缺失</th><th>数值</th><th>最小值</th><th>最大值</th><th>均值</th></tr></thead>
+      <tbody>${summary.columns.map((col) => `<tr><th scope="row">${esc(col.name)}</th><td>${col.missing}</td><td>${col.numeric}</td>
+        <td>${number(col.min)}</td><td>${number(col.max)}</td><td>${number(col.mean)}</td></tr>`).join('')}</tbody></table></div>`;
   }
 
   function banner(text, { tone = '', spin = false } = {}) {
@@ -666,7 +827,7 @@
     if (!pane) return;
     const analyses = S.session?.analyses || [];
     const record = analyses.find((r) => r.id === S.reportId) || analyses[0] || null;
-    const live = S.job?.status === 'running' ? null : S.job?.analysis;
+    const live = S.job?.sessionId === S.session?.id && S.job?.status === 'done' ? S.job.analysis : null;
     const active = record || (live ? { analysis: live, mode: S.job.mode, createdAt: new Date().toISOString(), model: S.job.model, paperCount: S.job.paperCount, paperIds: S.job.paperIds } : null);
 
     if (!active) {
@@ -886,13 +1047,17 @@
       .filter((id) => visiblePapers().some((p) => p.id === id))
       .slice(0, cap);
     if (!valid.length) { toast('请先勾选要翻译的文献', 'error'); return; }
+    if (!window.confirm(`将 ${valid.length} 篇文献的标题和可用摘要发送至翻译服务？遇到失败时可能改用其他已配置或免费翻译服务。`)) return;
+    S.translateSessionId = S.session?.id || '';
     S.translating = true;
+    S.tab = 'trace';
+    renderPane();
     renderHead();
     banner(`正在用翻译引擎翻译 ${valid.length} 篇文献的标题与摘要…（不走大模型）`, { spin: true });
     try {
       const data = await api('/api/direction/translate', {
         method: 'POST',
-        body: { sessionId: S.session?.id || '', paperIds: valid, engine: S.translateEngine || undefined },
+        body: { sessionId: S.translateSessionId, paperIds: valid, engine: S.translateEngine || undefined },
       });
       if (data.skipped) { toast(data.hint || '所选文献都已翻译过'); S.translating = false; renderHead(); banner(''); return; }
       S.translateJobId = data.jobId;
@@ -910,7 +1075,10 @@
     const tick = async () => {
       try {
         const job = await api(`/api/direction/translate/job/${encodeURIComponent(jobId)}`);
-        if (job.byId && Object.keys(job.byId).length) applyTranslation(job.byId);
+        if (S.translateJobId !== jobId) return;
+        const inSession = (S.session?.id || '') === S.translateSessionId;
+        updateSideTrace(jobId, '标题与摘要翻译', job.events || [], S.translateSessionId);
+        if (inSession && job.byId && Object.keys(job.byId).length) applyTranslation(job.byId);
         if (job.status === 'running') {
           const pct = job.total ? Math.round(job.done / job.total * 100) : 0;
           banner(`翻译引擎处理中：${job.done} / ${job.total} 段（${pct}%）。免费接口有频率限制，批量会慢一些…`, { spin: true });
@@ -922,7 +1090,8 @@
         S.translateJobId = '';
         renderHead();
         if (job.status === 'done') {
-          const { ok, errors } = applyTranslation(job.byId);
+          const { ok, errors } = inSession ? applyTranslation(job.byId) : { ok: 0, errors: 0 };
+          if (!inSession) { banner(''); return; }
           toast(ok ? `已翻译 ${ok} 篇${errors ? `，${errors} 篇失败（可改用已配密钥的翻译引擎重试）` : ''}` : '没有译出内容，请换一个翻译引擎重试', ok ? 'ok' : 'error');
           banner('', {});
         } else {
@@ -942,12 +1111,10 @@
   async function cancelTranslate() {
     const jobId = S.translateJobId;
     if (!jobId) return;
-    try { await api(`/api/direction/translate/job/${encodeURIComponent(jobId)}/cancel`, { method: 'POST', body: {} }); } catch { /* 已结束无所谓 */ }
-    clearTimeout(S.translateTimer);
-    S.translating = false;
-    S.translateJobId = '';
-    renderHead();
-    banner('已取消翻译', { tone: 'warn' });
+    try {
+      await api(`/api/direction/translate/job/${encodeURIComponent(jobId)}/cancel`, { method: 'POST', body: {} });
+      if (S.translateJobId === jobId) pollTranslate(jobId);
+    } catch (error) { banner(error.message, { tone: 'error' }); }
   }
 
   // 展开摘要走委托（paperRow 里的按钮没有独立 handler）
@@ -959,17 +1126,37 @@
   }, true);
 
   async function doSearch() {
+    if (S.busy) return;
     const topics = currentTopics();
     if (!topics.length) { toast('请先填一个主题关键词', 'error'); $('[data-topic-kw]')?.focus(); return; }
     S.busy = 'search';
+    const traceId = typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : null;
+    const trace = { kind: 'search', label: '本次检索', events: [] };
+    S.liveTrace = trace;
+    S.tab = 'trace';
+    renderPane();
+    let waiting = true;
+    let timer;
+    const pollTrace = async () => {
+      try {
+        const snapshot = await api(`/api/direction/search-trace/${encodeURIComponent(traceId)}`);
+        if ((waiting || snapshot.status !== 'running') && S.liveTrace === trace) {
+          trace.events = snapshot.events || [];
+          if (S.tab === 'trace') renderTrace();
+        }
+      } catch { /* Search POST carries the final result or error. */ }
+      if (waiting) timer = setTimeout(pollTrace, 800);
+    };
+    if (traceId) timer = setTimeout(pollTrace, 200);
     banner('正在检索…（每个主题一次请求，命中多时最多翻两页）', { spin: true });
     renderHead();
     try {
       // 已经在看某次检索时，重新检索覆盖这一次；否则新建
       const data = await api('/api/direction/search', {
         method: 'POST',
-        body: { sessionId: S.session?.id || '', topics, filters: S.filters },
+        body: { sessionId: S.session?.id || '', topics, filters: S.filters, traceId },
       });
+      trace.events = data.session.searchTrace || [];
       S.session = data.session;
       S.meta = data.meta || S.meta;
       S.topics = (data.session.topics || []).map((t, i) => ({ id: t.id || `t${i + 1}`, name: t.name || `主题 ${i + 1}`, keywords: t.keywords || '', exclude: t.exclude || '', field: t.field || 'default' }));
@@ -978,14 +1165,14 @@
       const keep = new Set((data.session.selected || []).filter((id) => (data.session.papers || []).some((p) => p.id === id)));
       S.selection = keep.size ? keep : new Set((data.session.papers || []).slice(0, 12).map((p) => p.id));
       S.reportId = data.session.analyses?.[0]?.id || '';
-      S.tab = 'papers';
       S.page = 1;
       S.ranks = {};
       S.rankNote = '';
       S.error = '';
       await loadSessions();
       render();
-      if (data.empty) banner(data.hint || '没有命中', { tone: 'warn' });
+      if (data.partial) banner(`检索部分完成，已保留 ${data.session.papers.length} 篇候选。`, { tone: 'warn' });
+      else if (data.empty) banner(data.hint || '没有命中', { tone: 'warn' });
       else banner(`检索完成：${data.session.papers.length} 篇候选（${data.wosStrict ? '已按 WoS 收录核对' : '核心来源：CWTS Core 近似'}）`, { tone: 'ok' });
       if (!keep.size && S.selection.size) saveSelection();
       setTimeout(() => { if (S.job?.status !== 'running') banner(''); }, 4000);
@@ -993,6 +1180,9 @@
       S.error = '';
       banner(error.message, { tone: 'error' });
     } finally {
+      waiting = false;
+      clearTimeout(timer);
+      if (traceId && S.tab === 'trace') await pollTrace();
       S.busy = '';
       renderHead();
     }
@@ -1007,26 +1197,34 @@
   }
 
   async function doAnalyze() {
+    if (S.busy) return;
     if (!S.session) { toast('先检索一次，再选文献分析', 'error'); return; }
     if (!S.selection.size) { toast('请先勾选至少 1 篇文献', 'error'); S.tab = 'papers'; renderPane(); return; }
     const cap = S.meta?.limits?.maxAnalyzePapers || MAX_SELECT;
     const picked = [...S.selection].slice(0, cap);
     if (S.selection.size > cap) toast(`单次最多分析 ${cap} 篇，已取前 ${cap} 篇`, 'warn');
-    const profileId = window.Worlex?.readModelPick?.('direction') || localStorage.getItem('aiModel:direction') || '';    S.busy = 'analyze';
+    const profileId = window.Worlex?.readModelPick?.('direction') || localStorage.getItem('aiModel:direction') || '';
+    if (!window.confirm(`向所选模型提交 ${picked.length} 篇文献的标题、可用摘要和研究问题？本次不会切换到其他模型供应商。`)) return;
+    S.busy = 'analyze';
+    const sessionId = S.session.id;
+    S.liveTrace = { kind: 'analysis', label: '本次分析', events: [] };
+    S.tab = 'trace';
+    renderPane();
     renderHead();
     banner('正在提交分析任务…', { spin: true });
     try {
       const data = await api('/api/direction/analyze', {
         method: 'POST',
         body: {
-          sessionId: S.session.id,
+          sessionId,
           paperIds: picked,
           mode: $('[data-dir="mode"]')?.value || 'both',
           major: $('[data-dir="major"]')?.value?.trim()?.slice(0, 160) || '',
           profileId,
+          allowAbstractTransfer: true,
         },
       });
-      S.job = { id: data.jobId, status: 'running', chars: 0, analysis: null, paperIds: picked, mode: data.mode, model: data.model, paperCount: data.paperCount };
+      S.job = { id: data.jobId, sessionId, status: 'running', chars: 0, analysis: null, paperIds: picked, mode: data.mode, model: data.model, paperCount: data.paperCount };
       startPoll(data.jobId);
     } catch (error) {
       S.busy = '';
@@ -1042,6 +1240,8 @@
       try {
         const job = await api(`/api/direction/job/${encodeURIComponent(jobId)}`);
         S.job = { ...S.job, ...job };
+        S.liveTrace = { kind: 'analysis', label: '本次分析', events: job.events || [], recordId: job.recordId };
+        if (S.tab === 'trace') renderTrace();
         if (job.status === 'running') {
           const secs = Math.round((Date.now() - S.pollStartedAt) / 1000);
           banner(`模型正在读摘要并组织结论…已生成 ${job.chars} 字 / ${secs}s${job.paperCount ? `（${job.paperCount} 篇）` : ''}`, { spin: true });
@@ -1052,14 +1252,13 @@
         stopPoll();
         S.busy = '';
         if (job.status === 'done' && job.analysis) {
-          banner('分析完成', { tone: 'ok' });
+          banner(job.recordId ? '分析完成' : '分析完成，但报告未保存', { tone: job.recordId ? 'ok' : 'warn' });
           // 报告已由后端落库，重新拉一次会话拿到 recordId 与历史列表
-          await loadSession(S.session.id, { silent: true });
-          S.tab = 'report';
+          if (job.recordId && S.session?.id === S.job.sessionId) await loadSession(S.job.sessionId, { silent: true });
           render();
           setTimeout(() => banner(''), 3000);
         } else {
-          banner(job.error || '分析失败，请重试', { tone: 'error' });
+          banner(job.error || '分析失败，请重试', { tone: job.status === 'cancelled' ? 'warn' : 'error' });
           renderHead();
         }
       } catch (error) {
@@ -1081,14 +1280,10 @@
     if (!jobId) return;
     try {
       await api(`/api/direction/job/${encodeURIComponent(jobId)}/cancel`, { method: 'POST', body: {} });
-      banner('已取消这次分析', { tone: 'warn' });
+      banner('已请求取消，等待执行端确认', { tone: 'warn' });
     } catch (error) {
       banner(error.message, { tone: 'error' });
     }
-    stopPoll();
-    S.busy = '';
-    S.job = { ...S.job, status: 'error', error: '已取消' };
-    renderHead();
   }
 
   function currentRecordId() {

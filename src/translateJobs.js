@@ -19,6 +19,7 @@ export function translateJobSummary(job) {
     engine: job.engine,
     error: job.error,
     byId: job.viewById || {},
+    ...(job.trace ? { events: job.trace.events } : {}),
     elapsedMs: (job.finishedAt || Date.now()) - job.startedAt,
   };
 }
@@ -30,14 +31,14 @@ export function translateJobSummary(job) {
  */
 export function startTranslateJob({
   kind = 'translate', items = [], settings = {}, engine = '',
-  translateImpl, onResult, logger,
+  translateImpl, onResult, logger, trace,
 } = {}) {
   const id = `tr-${randomUUID().slice(0, 8)}`;
   const controller = new AbortController();
   const job = {
     id, kind, status: 'running', total: items.length, done: 0,
     engine, error: '', viewById: {}, startedAt: Date.now(), finishedAt: 0,
-    controller,
+    controller, trace,
   };
   jobs.set(id, job);
   if (jobs.size > MAX_HISTORY) {
@@ -49,7 +50,7 @@ export function startTranslateJob({
     const raw = await translateImpl(items, {
       settings, engine, signal: controller.signal,
       onProgress: (done) => { job.done = done; },
-      logger,
+      logger, trace,
     });
     const byId = {};
     for (const row of raw || []) if (row?.id) byId[row.id] = row;
@@ -59,9 +60,13 @@ export function startTranslateJob({
     }
   }).catch((e) => {
     job.status = 'error';
-    job.error = String(e?.message || e).slice(0, 300);
+    job.error = trace ? '翻译任务失败，请查看执行记录' : String(e?.message || e).slice(0, 300);
     if (e?.name === 'AbortError' || controller.signal.aborted) { job.status = 'error'; job.error = '已取消'; }
-  }).finally(() => { job.finishedAt = Date.now(); job.done = job.total; });
+  }).finally(() => {
+    trace?.closePending(controller.signal.aborted ? 'cancelled' : 'error', controller.signal.aborted ? '已取消' : '翻译未能完成');
+    job.finishedAt = Date.now();
+    job.done = job.total;
+  });
   return job;
 }
 
@@ -71,6 +76,7 @@ export function cancelTranslateJob(id) {
   const job = jobs.get(String(id || ''));
   if (!job || job.status !== 'running') return false;
   job.controller.abort();
+  job.trace?.closePending('cancelled', '已取消');
   job.status = 'error';
   job.error = '已取消';
   job.finishedAt = Date.now();

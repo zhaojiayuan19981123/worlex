@@ -35,7 +35,7 @@ function officialDeepLEndpoint(key) {
  * DeepL 官方 API 自 2025 年起要求 Authorization: DeepL-Auth-Key。
  * 自定义 DeepLX 端点不是官方协议，保留旧的 form 请求以兼容常见 DeepLX 部署。
  */
-async function viaDeepL(text, settings, target) {
+async function viaDeepL(text, settings, target, fetch = globalThis.fetch) {
   const key = String(settings.deeplKey || '').trim();
   const customEndpoint = String(settings.deeplEndpoint || '').trim();
   const targetLang = target === 'en' ? 'EN-US' : 'ZH-HANS';
@@ -67,7 +67,7 @@ async function viaDeepL(text, settings, target) {
 const VOLC_WEB_LANG = { zh: 'zh', 'zh-tw': 'zh-Hant', en: 'en', ja: 'ja', ko: 'ko', fr: 'fr', de: 'de', es: 'es', ru: 'ru', pt: 'pt', it: 'it' };
 
 /** 火山翻译 · 网页版公开接口（免密钥，适合划词/轻量场景） */
-async function viaVolcWeb(text, settings, target) {
+async function viaVolcWeb(text, settings, target, fetch = globalThis.fetch) {
   const targetLang = VOLC_WEB_LANG[target] || 'zh';
   const sourceLang = target === 'en' ? 'zh' : 'en';
   const res = await fetch('https://translate.volcengine.com/crx/translate/v1/', {
@@ -90,7 +90,7 @@ const VOLC_API_LANG = { zh: 'zh', 'zh-tw': 'zh-Hant', en: 'en', ja: 'ja', ko: 'k
  * settings.volcKey = "AccessKeyId#SecretAccessKey"，settings.volcRegion 默认 cn-north-1。
  * 支持一次传多段文本（texts），批量走 TextList，省签名次数。
  */
-async function viaVolcApiBatch(texts, settings, target) {
+async function viaVolcApiBatch(texts, settings, target, fetch = globalThis.fetch) {
   const raw = String(settings.volcKey || '').trim();
   const [ak, sk] = raw.split('#');
   if (!ak || !sk) throw new Error('火山引擎翻译需要 AccessKeyId#SecretAccessKey，请在设置中按 AK#SK 格式填写');
@@ -147,8 +147,8 @@ async function viaVolcApiBatch(texts, settings, target) {
   return texts.map((t, i) => String(list[i]?.Translation || '').trim() || t);
 }
 
-function volcApiSingle(text, settings, target) {
-  return viaVolcApiBatch([text], settings, target).then((out) => out[0]);
+function volcApiSingle(text, settings, target, fetchImpl) {
+  return viaVolcApiBatch([text], settings, target, fetchImpl).then((out) => out[0]);
 }
 
 // ==================== 有道 ====================
@@ -157,7 +157,7 @@ const YOUDAO_LANG = { zh: 'zh-CHS', 'zh-tw': 'zh-CHT', en: 'en', ja: 'ja', ko: '
 const youdaoLang = (l) => YOUDAO_LANG[l] || 'zh-CHS';
 
 /** 有道翻译 · 网页版公开端点（免密钥） */
-async function viaYoudaoWeb(text, settings, target) {
+async function viaYoudaoWeb(text, settings, target, fetch = globalThis.fetch) {
   const targetLang = youdaoLang(target);
   const sourceLang = target === 'en' ? 'zh-CHS' : 'en';
   const params = new URLSearchParams({ from: sourceLang, to: targetLang, q: text });
@@ -185,7 +185,7 @@ export function youdaoTruncate(q) {
  * 有道智云文本翻译（sign v3）。
  * settings.youdaoKey = "应用ID#应用密钥"，settings.youdaoVocabId 可选。
  */
-async function viaYoudaoApi(text, settings, target) {
+async function viaYoudaoApi(text, settings, target, fetch = globalThis.fetch) {
   const raw = String(settings.youdaoKey || '').trim();
   const [appKey, appSecret] = raw.split('#');
   if (!appKey || !appSecret) throw new Error('有道智云翻译需要 应用ID#应用密钥，请在设置中按该格式填写');
@@ -219,7 +219,7 @@ async function viaYoudaoApi(text, settings, target) {
 const BAIDU_LANG = { zh: 'zh', 'zh-tw': 'cht', en: 'en', ja: 'jp', ko: 'kor', fr: 'fra', de: 'de', es: 'spa', ru: 'ru', pt: 'pt', it: 'it' };
 
 /** 百度翻译开放平台（通用文本翻译）。settings.baiduKey = "AppID#密钥"。 */
-async function viaBaidu(text, settings, target) {
+async function viaBaidu(text, settings, target, fetch = globalThis.fetch) {
   const raw = String(settings.baiduKey || '').trim();
   const [appid, key] = raw.split('#');
   if (!appid || !key) throw new Error('百度翻译需要 AppID#密钥，请在设置中按该格式填写');
@@ -247,7 +247,7 @@ async function viaBaidu(text, settings, target) {
 const TENCENT_LANG = { zh: 'zh', 'zh-tw': 'zh-TW', en: 'en', ja: 'ja', ko: 'ko', fr: 'fr', de: 'de', es: 'es', ru: 'ru', pt: 'pt', it: 'it' };
 
 /** 腾讯云文本翻译（TextTranslate，TC3-HMAC-SHA256 签名）。settings.tencentKey = "SecretId#SecretKey"。 */
-async function viaTencent(text, settings, target) {
+async function viaTencent(text, settings, target, fetch = globalThis.fetch) {
   const raw = String(settings.tencentKey || '').trim();
   const [secretId, secretKey] = raw.split('#');
   if (!secretId || !secretKey) throw new Error('腾讯云翻译需要 SecretId#SecretKey，请在设置中按该格式填写');
@@ -298,7 +298,7 @@ async function viaTencent(text, settings, target) {
 
 // ==================== 免费接口（MyMemory） ====================
 
-async function viaFree(text, settings, target) {
+async function viaFree(text, settings, target, fetch = globalThis.fetch) {
   const pair = target === 'en' ? 'zh-CN|en' : 'en|zh-CN';
   const url = 'https://api.mymemory.translated.net/get?q=' + encodeURIComponent(text) + '&langpair=' + pair;
   const res = await fetch(url, { headers: { 'User-Agent': 'SciTerminal/1.0' } });
@@ -338,16 +338,16 @@ export const NON_LLM_PROVIDERS = new Set(
 );
 
 /** 单段翻译入口：providerId → 对应服务 */
-export async function translateWithProvider(providerId, text, settings, target) {
+export async function translateWithProvider(providerId, text, settings, target, fetchImpl) {
   switch (providerId) {
-    case 'deepl': return viaDeepL(text, settings, target);
-    case 'volcweb': return viaVolcWeb(text, settings, target);
-    case 'volcapi': return volcApiSingle(text, settings, target);
-    case 'youdaoweb': return viaYoudaoWeb(text, settings, target);
-    case 'youdaoapi': return viaYoudaoApi(text, settings, target);
-    case 'baidu': return viaBaidu(text, settings, target);
-    case 'tencent': return viaTencent(text, settings, target);
-    case 'free': return viaFree(text, settings, target);
+    case 'deepl': return viaDeepL(text, settings, target, fetchImpl);
+    case 'volcweb': return viaVolcWeb(text, settings, target, fetchImpl);
+    case 'volcapi': return volcApiSingle(text, settings, target, fetchImpl);
+    case 'youdaoweb': return viaYoudaoWeb(text, settings, target, fetchImpl);
+    case 'youdaoapi': return viaYoudaoApi(text, settings, target, fetchImpl);
+    case 'baidu': return viaBaidu(text, settings, target, fetchImpl);
+    case 'tencent': return viaTencent(text, settings, target, fetchImpl);
+    case 'free': return viaFree(text, settings, target, fetchImpl);
     case 'builtin': throw new Error('内置翻译模型请走 translateWithBuiltin（需要大模型调用链路，不是传统翻译服务）');
     default: throw new Error(`未知翻译服务：${providerId}`);
   }

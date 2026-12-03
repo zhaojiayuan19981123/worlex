@@ -8,6 +8,7 @@
 import {
   NON_LLM_PROVIDERS, TRANSLATE_PROVIDERS, translateWithProvider, translateProviderLabel,
 } from './translateProviders.js';
+import { resourceLabel } from './directionTrace.js';
 
 /** 一次请求最多塞多少字符：有道网页版 1000 字可用、1500 字报 103，留足余量 */
 const MAX_CHUNK = 850;
@@ -92,23 +93,38 @@ export async function translateSegments(segments, options = {}) {
     .filter((id) => id !== primary && engineConfigured(id, settings))];
   let lastAt = 0;
 
-  async function requestOnce(text, engine) {
+  async function requestOnce(text, engine, segment, chunk, attempt) {
     if (WEB_ENGINES.has(engine)) {
       const wait = WEB_MIN_GAP_MS - (Date.now() - lastAt);
       if (wait > 0) await sleep(wait, signal);
     }
     lastAt = Date.now();
-    const out = await impl(engine, text, settings, 'zh');
+    signal?.throwIfAborted();
+    const trackedFetch = options.trace ? async (url, init = {}) => {
+      signal?.throwIfAborted();
+      const finish = options.trace.start(translateProviderLabel(engine),
+        `${init.method || 'GET'} · 翻译第 ${segment} 段 / 分片 ${chunk} / 尝试 ${attempt}`, resourceLabel(url));
+      try {
+        const requestSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000);
+        const response = await fetch(url, { ...init, signal: requestSignal });
+        finish(response.ok ? 'done' : 'error', `HTTP ${response.status}${response.redirected ? ` · 最终来源 ${resourceLabel(response.url)}` : ''}`);
+        return response;
+      } catch (error) {
+        finish(signal?.aborted ? 'cancelled' : 'error', signal?.aborted ? '已中止' : '连接失败或超时');
+        throw error;
+      }
+    } : undefined;
+    const out = await impl(engine, text, settings, 'zh', trackedFetch);
     const value = String(out || '').trim();
     if (!value) throw new Error(`${translateProviderLabel(engine)} 返回空译文`);
     return value;
   }
 
-  async function requestWithFallback(text) {
+  async function requestWithFallback(text, segment, chunk) {
     let last;
     for (const engine of chain) {
       for (let attempt = 0; attempt < 2; attempt += 1) {
-        try { return await requestOnce(text, engine); } catch (e) {
+        try { return await requestOnce(text, engine, segment, chunk, attempt + 1); } catch (e) {
           if (e?.name === 'AbortError' || signal?.aborted) throw e;
           last = e;
           log(`[翻译] ${engine} 失败（第 ${attempt + 1} 次）：${e?.message || e}`);
@@ -123,14 +139,16 @@ export async function translateSegments(segments, options = {}) {
   const results = [];
   let done = 0;
   for (const seg of list) {
+    signal?.throwIfAborted();
     const id = String(seg?.id ?? '');
     const chunks = splitForEngine(seg?.text);
     if (!chunks.length) { results.push({ id, translation: '', error: '' }); done += 1; options.onProgress?.(done, list.length); continue; }
     try {
       const parts = [];
-      for (const chunk of chunks) parts.push(await requestWithFallback(chunk));
+      for (const [index, chunk] of chunks.entries()) parts.push(await requestWithFallback(chunk, done + 1, index + 1));
       results.push({ id, translation: parts.join('\n'), error: '' });
     } catch (e) {
+      signal?.throwIfAborted();
       results.push({ id, translation: '', error: String(e?.message || e).slice(0, 200) });
     }
     done += 1;

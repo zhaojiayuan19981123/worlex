@@ -21,6 +21,7 @@
   const CLUSTER_K = 0.022;       // 向簇中心引力（簇要收得紧，才不会糊成一团）
   const CENTER_K = 0.0012;       // 向画布中心引力
   const TOPIC_COLORS = 8;        // 主题色数量（与 CSS 的 .t0~.t7 对应）
+  const PAPER_DOT_RADIUS = 3;
   const LABEL_MAX = 14;          // 主题标签最多显示几个字（超出以省略号收尾）
   const LABEL_GAP = 6;           // 标签与簇边界的最小间距
   const LABEL_LINE = 15;         // 标签行高，用于避让时上下错开
@@ -193,7 +194,7 @@
     const bar = el('div', 'kg-toolbar');
     const head = el('div', 'kg-head');
     head.appendChild(el('h1', 'kg-title', '知识图谱'));
-    head.appendChild(el('p', 'kg-sub', '一个主题一种颜色，圆越大表示相连的文献越多。点击任一节点：颜色越深，说明它和这一篇越相关。连线表示两篇文献同关键词、同研究方法或同研究对象。'));
+    head.appendChild(el('p', 'kg-sub', '每个小黑点代表一篇文献，色块区分主题。连线表示文献共享关键词、研究方法或研究对象。'));
     bar.appendChild(head);
 
     const tools = el('div', 'kg-tools');
@@ -250,18 +251,14 @@
     const tip = el('div', 'kg-tip');
     tip.setAttribute('role', 'tooltip');
 
-    // 图例：说明「圆的大小」读什么；深浅只在点开某个节点后才出现
+    // 主题由簇颜色和标签表示，文献节点统一为小黑点。
     const legend = el('div', 'kg-legend');
     legend.setAttribute('role', 'note');
     const legendDots = el('span', 'kg-legend-dots');
     legendDots.setAttribute('aria-hidden', 'true');
-    [5, 8, 11, 13].forEach((r) => {
-      const dot = el('i', 'kg-legend-dot');
-      dot.style.setProperty('--kg-r', r + 'px');
-      legendDots.appendChild(dot);
-    });
+    legendDots.appendChild(el('i', 'kg-legend-dot'));
     legend.appendChild(legendDots);
-    legend.appendChild(el('span', 'kg-legend-text', '圆越大，相连的文献越多'));
+    legend.appendChild(el('span', 'kg-legend-text', '每个黑点代表一篇文献'));
 
     // 聚类进度浮层：盖在画布左上角，不遮旧图谱（聚类期间旧结果仍然可看可点）
     const progress = el('div', 'kg-progress');
@@ -585,13 +582,13 @@
       e.line = line;
     }
 
-    // 文献节点：平涂圆点，半径 = 关联文献数；深浅在选中时按相关性写入 --kg-fill
+    // 缩小可见圆点，保持原有布局半径和点击范围。
     for (const n of S.nodes) {
       const g = svg('g', {
         class: `kg-node t${n.color}`, tabindex: '0', role: 'button',
         'aria-label': nodeAria(n),
       });
-      const disc = svg('circle', { class: 'kg-disc', r: n.r.toFixed(1) });
+      const disc = svg('circle', { class: 'kg-disc', r: PAPER_DOT_RADIUS });
       const hit = svg('circle', { class: 'kg-hit', r: (n.r + 7).toFixed(1) });
       g.appendChild(disc);
       g.appendChild(hit);

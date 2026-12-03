@@ -292,12 +292,23 @@ async function ensureProxyDetected({ force = false } = {}) {
 }
 
 /** 所有 AI 出站请求的统一出口。 */
-async function modelFetch(url, init) {
+async function modelFetch(url, init, onTransport) {
+  const send = async (proxyUrl) => {
+    const finish = onTransport?.({ url, proxyUrl });
+    try {
+      const response = await proxiedFetch(url, init, { proxyUrl });
+      finish?.(response.ok ? 'done' : 'error', `HTTP ${response.status}${response.redirected ? ` · 最终来源 ${new URL(response.url).origin}` : ''}`);
+      return response;
+    } catch (error) {
+      finish?.(init.signal?.aborted ? 'cancelled' : 'error', init.signal?.aborted ? '请求中止' : '连接失败');
+      throw error;
+    }
+  };
   const config = currentProxyConfig();
   const proxyUrl = outboundProxy.proxyForRequest(config, proxyState);
-  if (proxyUrl) return proxiedFetch(url, init, { proxyUrl });
+  if (proxyUrl) return send(proxyUrl);
   try {
-    return await proxiedFetch(url, init, { proxyUrl: '' });
+    return await send('');
   } catch (e) {
     if (!outboundProxy.shouldRetryWithProxy(e, config)) throw e;
     let detected = proxyState.detectedUrl;
@@ -305,7 +316,8 @@ async function modelFetch(url, init) {
       try { detected = (await ensureProxyDetected({ force: true })).url; } catch (_) { detected = ''; }
     }
     if (!detected) throw e;
-    return proxiedFetch(url, init, { proxyUrl: detected });   // 直连不通 → 走本地代理再试一次
+    init.signal?.throwIfAborted();
+    return send(detected);
   }
 }
 
@@ -531,14 +543,18 @@ function endpointFailureMessage(up, detail) {
  * 对**一条**配置发起调用（单供应商版本）。多供应商的故障转移由下面的 fetchModelCompletion 负责，
  * 这里只管「同一条配置内部的端点回退」（chat / responses、补 /v1、换 assistant 写法）。
  */
-async function fetchModelCompletionOnce(profile, payload, { stream = false, timeoutMs = 0, thinking = 'auto' } = {}) {
+async function fetchModelCompletionOnce(profile, payload, { stream = false, timeoutMs = 0, thinking = 'auto', signal, onRequest, onTransport } = {}) {
   const budgetMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : currentRequestTimeoutMs();
   const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal?.throwIfAborted();
   const timer = setTimeout(() => controller.abort(), budgetMs);
+  signal?.addEventListener('abort', abort, { once: true });
   const attempts = buildEndpointAttempts(profile);
   const failures = [];
   // 返回句柄：cancel 清超时定时器；abort 主动掐断上游（路由器决定「换下一家」时要用，避免留着半开的 SSE 连接）
-  const done = (up) => ({ up, cancel: () => clearTimeout(timer), abort: () => controller.abort() });
+  const dispose = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); };
+  const done = (up) => ({ up, cancel: dispose, abort });
 
   // 同一端点内的一次请求（含两种兜底重发：服务拒绝 system role / 上游不认「思考」参数）
   //
@@ -553,9 +569,21 @@ async function fetchModelCompletionOnce(profile, payload, { stream = false, time
       withThinking(messages ? { ...payload, messages } : payload, profile, mode),
       attempt.format, stream, attempt.assistantStyle,
     ));
-    const post = (body) => modelFetch(url, {
-      method: 'POST', headers: modelHeaders(profile), signal: controller.signal, body,
-    });
+    const post = async (body) => {
+      controller.signal.throwIfAborted();
+      const finish = onRequest?.({ url, format: attempt.format, model: profile.model });
+      try {
+        const response = await modelFetch(url, {
+          method: 'POST', headers: modelHeaders(profile), signal: controller.signal, body,
+        }, onTransport);
+        const html = isHtmlResponse(response);
+        finish?.(response.ok && !html ? 'done' : 'error', `HTTP ${response.status}${html ? ' · 网页响应' : ''}`);
+        return response;
+      } catch (error) {
+        finish?.(signal?.aborted ? 'cancelled' : 'error', signal?.aborted ? '已中止请求' : (controller.signal.aborted ? '请求超时' : '连接失败'));
+        throw error;
+      }
+    };
     let up = await post(build(null));
     if (!up.ok) {
       const detail = up._litErrorText ?? await up.text().catch(() => '');
@@ -607,7 +635,8 @@ async function fetchModelCompletionOnce(profile, payload, { stream = false, time
     last._litFailures = failures.slice();
     return done(last);
   } catch (e) {
-    clearTimeout(timer);
+    dispose();
+    signal?.throwIfAborted();
     if (e?.name === 'AbortError') {
       const err = new Error('AI 请求超时（' + Math.round(budgetMs / 1000) + ' 秒）。模型可能正在推理、或上游较慢；可在「AI 设置 → 高级设置」里调大「单次请求超时」。');
       err.kind = 'timeout';   // 让路由器能把「超时」和其它失败区分开
@@ -857,6 +886,7 @@ function syntheticFailureResponse(detail) {
  * 「每条配置各自的原因」挂到 up._litProviderFailures（见 endpointFailureMessage）。
  */
 async function fetchModelCompletion(preferred, payload, opts = {}) {
+  if (opts.singleProvider) return fetchModelCompletionOnce(preferred, payload, opts);
   const plan = routerPlan(preferred, opts.settings);
   if (!plan.candidates.length) throw new Error(noModelError());
   const tracker = requestTracker();

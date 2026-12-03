@@ -290,12 +290,11 @@ async function fetchJson(url, { fetchImpl, signal, timeoutMs = 30000 }) {
     let data = null;
     try { data = JSON.parse(text); } catch { data = null; }
     if (!res.ok) {
-      const detail = clean(data?.message || data?.error || text).slice(0, 200);
-      const error = new Error(`检索接口返回 ${res.status}${detail ? `：${detail}` : ''}`);
+      const error = new Error(`OpenAlex HTTP ${res.status}`);
       error.status = res.status;
       throw error;
     }
-    if (!data) throw new Error('检索接口返回的不是 JSON');
+    if (!Array.isArray(data?.results)) throw new Error('OpenAlex 响应缺少文献列表');
     return data;
   } finally {
     clearTimeout(timer);
@@ -316,9 +315,21 @@ export async function searchTopic(topic, filters, deps = {}) {
   let droppedByExclude = 0;
   let droppedByScope = 0;
   let pages = 0;
+  let errorMessage = '';
 
   for (let page = 1; page <= 2; page += 1) {
-    const data = await fetchJson(buildUrl(topic, f, { page, mailto: deps.mailto || '' }), deps);
+    const url = buildUrl(topic, f, { page, mailto: deps.mailto || '' });
+    const endpoint = new URL(url);
+    const finish = deps.trace?.start('OpenAlex', `GET · 检索主题「${topic.name}」· 第 ${page} 页`, endpoint.origin + endpoint.pathname);
+    let data;
+    try {
+      data = await fetchJson(url, deps);
+      finish?.('done', `返回 ${Array.isArray(data?.results) ? data.results.length : 0} 条记录`);
+    } catch (error) {
+      errorMessage = error.status ? `HTTP ${error.status}` : (error.name === 'AbortError' ? '请求超时或中止' : '连接或响应解析失败');
+      finish?.('error', errorMessage);
+      break;
+    }
     pages = page;
     total = Number(data?.meta?.count) || 0;
     const results = Array.isArray(data?.results) ? data.results : [];
@@ -347,7 +358,7 @@ export async function searchTopic(topic, filters, deps = {}) {
     if (results.length < f.perTopic) break;
   }
 
-  return { topicId: topic.id, topicName: topic.name, total, works: collected, droppedByExclude, droppedByScope, pages, error: '' };
+  return { topicId: topic.id, topicName: topic.name, total, works: collected, droppedByExclude, droppedByScope, pages, error: errorMessage };
 }
 
 /** 并发受限的 map：同时最多 3 个请求，避免一次开 6 条把接口打限流 */
@@ -380,8 +391,8 @@ export async function searchTopics(topics, filters, deps = {}) {
   const settled = await mapLimit(list, clampInt(deps.concurrency, 1, 4, 3), async (topic) => {
     try {
       return await searchTopic(topic, f, deps);
-    } catch (error) {
-      return { topicId: topic.id, topicName: topic.name, total: 0, works: [], droppedByExclude: 0, droppedByScope: 0, pages: 0, error: error.message || '检索失败' };
+    } catch {
+      return { topicId: topic.id, topicName: topic.name, total: 0, works: [], droppedByExclude: 0, droppedByScope: 0, pages: 0, error: '文献数据处理失败' };
     }
   });
 
