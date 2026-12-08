@@ -19,6 +19,7 @@
     keywords: { key: 'keywords', label: '关键词', type: 'text', ai: true, w: 160 },
     abstract: { key: 'abstract', label: '摘要(中文)', type: 'md', ai: true, w: 240 },
     // —— 实证类深度解析字段（顺序与 src/aiExtractor.js 的 TYPE_FIELDS.empirical 一致）——
+    theory: { key: 'theory', label: '理论', type: 'text', ai: true, w: 220 },
     researchQuestion: { key: 'researchQuestion', label: '研究问题', type: 'md', ai: true, w: 280 },
     scienceQuestion: { key: 'scienceQuestion', label: '科学问题', type: 'md', ai: true, w: 280 },
     researchObject: { key: 'researchObject', label: '研究对象（样本）', type: 'md', ai: true, w: 260 },
@@ -50,17 +51,16 @@
     background: { key: 'background', label: '研究背景', type: 'md', ai: true, w: 260 },
     summary: { key: 'summary', label: '一段话总结', type: 'md', ai: true, w: 280 },
     innovation: { key: 'innovation', label: '创新点', type: 'md', ai: true, w: 240 },
-    theory: { key: 'theory', label: '理论', type: 'md', ai: true, w: 220 },
     results: { key: 'results', label: '实验结果', type: 'md', ai: true, w: 260 },
     conclusion: { key: 'conclusion', label: '结论', type: 'md', ai: true, w: 260 },
     model: { key: 'model', label: '模型', type: 'md', ai: true, w: 220 },
     paramDiscussion: { key: 'paramDiscussion', label: '参数讨论', type: 'md', ai: true, w: 260 },
   };
   // 两个文库各自的字段排布（界面分开，不一致）
-  // 实证类：导入时间 → 书目 → 摘要 → 研究问题/对象/结论/机制/边界 → 方法/设计/构念 →
+  // 实证类：导入时间 → 书目 → 摘要 → 理论 → 研究问题/对象/结论/机制/边界 → 方法/设计/构念 →
   //        自变量/因变量/调节/中介/控制 → 批判性思考 → 我的思考（手写） → 对文献综述的用处 → 研究空白
   const TYPE_ORDER = {
-    empirical: ['importedAt', 'title', 'authors', 'journal', 'year', 'doi', 'keywords', 'abstract',
+    empirical: ['importedAt', 'title', 'authors', 'journal', 'year', 'doi', 'keywords', 'abstract', 'theory',
       'researchQuestion', 'scienceQuestion', 'researchObject', 'coreFindings', 'mechanism', 'boundaryConditions',
       'method', 'researchDesign', 'constructs',
       'independentVar', 'dependentVar', 'moderatorVar', 'mediatorVar', 'controlVar',

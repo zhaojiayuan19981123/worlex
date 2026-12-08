@@ -46,7 +46,9 @@ const SYSTEM_PROMPT = [
   '5) 报告要详细：把脉络、共识、分歧、方法趋势写成独立段落；每条空白写清类型、成因、影响与核查方式；每个方向写清假设、步骤、评价、资源与产出。字数不够详细就是不合格。',
   '6) 证据不足时明确写「证据不足」，宁少勿凑。',
   '7) 除 visualization 字段外，全部用简体中文，专业术语可保留英文原文。',
-  '8) ★ visualization 里的所有文字（keywords.text、nodes.label、nodes.summary、edges.label）必须是纯英文，不得出现任何中文 / 日文 / 韩文字符；内容只能来自所给英文摘要，不得取自中文译文或报告文字。',
+  '8) ★ visualization 里的所有文字（keywords.text、nodes.label、nodes.summary、edges.label）必须是纯英文，不得出现任何中文 / 日文 / 韩文字符；内容只能来自所给英文摘要与作者关键词，不得取自中文译文或报告文字。',
+  '9) ★ 词云关键词是英文词云的唯一数据来源：从所选文献英文摘要与作者关键词中挑反复出现的概念，不要发明词，也不要用报告里的小结文字造词。',
+  '10) ★ 主题图谱要反映「文献之间」的关系：nodes 的 papers 填支撑该主题的文献编号；edges 用共同证据、关键词重叠、方法承接或对立来连接节点，线越粗关系越强；clusters 与 theme 类节点应能互相印证。',
   '只输出一个 JSON 对象，不要 Markdown、不要代码块、不要任何解释文字。JSON 结构：',
   '{',
   '  "overview": "6-10 句：这批文献共同在解决什么问题、研究脉络走到哪、已有什么共识、分歧或证据薄弱的地方在哪",',
@@ -63,7 +65,7 @@ const SYSTEM_PROMPT = [
   '    "edges": [{"source":"n1","target":"n2","weight":2,"label":"shared evidence"}]',
   '  }',
   '}',
-  'visualization 要求：keywords 给 25-40 个英文词或短语（来自摘要反复出现的概念，weight 1-10，越重要越大）；nodes 给 4-10 个节点，id 唯一且 edges 只能引用这些 id，type 取 theme/gap/direction，papers 是证据编号；edges 给节点间的语义关系（共同证据、方法承接或对立），weight 1-5。',
+  'visualization 要求：keywords 给 25-40 个英文词或短语（来自摘要与作者关键词反复出现的概念，weight 1-10，越重要越大，作为英文词云的唯一数据）；nodes 给 4-10 个节点，id 唯一且 edges 只能引用这些 id，type 取 theme/gap/direction，papers 是支撑该节点的文献编号；edges 给文献之间的主题连接（共同证据、关键词重叠、方法承接或对立），weight 1-5。',
 ].join('\n');
 
 const MODE_INSTRUCTION = {
@@ -81,11 +83,14 @@ export function describePaper(paper, index, abstractChars = 1100) {
   const authors = Array.isArray(paper?.authors) ? paper.authors : [];
   const authorText = authors.length > 6 ? `${authors.slice(0, 6).join('；')} 等` : authors.join('；');
   const abstract = clip(paper?.abstract, abstractChars);
+  const keywords = (Array.isArray(paper?.keywords) ? paper.keywords : [])
+    .map((k) => clip(k, 80)).filter(Boolean).slice(0, 12);
   return [
     `【${index}】${clip(paper?.title, 260) || '（无标题）'}`,
     `作者：${clip(authorText, 220) || '未提供'}｜年份：${paper?.year || '未提供'}｜期刊/会议：${clip(paper?.venue, 120) || '未提供'}｜被引：${paper?.citedBy || 0}`,
+    keywords.length ? `作者关键词：${keywords.join('；')}` : '',
     abstract ? `摘要：${abstract}` : '摘要：公开元数据未提供（该篇只能按标题判断，引用它时要格外保守）',
-  ].join('\n');
+  ].filter(Boolean).join('\n');
 }
 
 /**
@@ -412,6 +417,119 @@ export function normalizeAnalysis(payload, { paperCount = 0, mode = 'both' } = {
     mode: picked,
     paperCount,
   };
+}
+
+// ---------- 可视化兜底：模型漏给时，仍能从摘要与关键词画出英文词云 / 主题图谱 ----------
+const EN_STOPWORDS = new Set(`a an the and or but if then than that this these those of in on at by for from with without into over under between among during about above below up down out off again further once here there when where why how all any both each few more most other some such no nor not only own same so too very can will just don should now may might must shall also using used use based result results study studies paper papers article articles method methods approach approaches model models data analysis analyses find found show shows shown however therefore thus while whereas since because although though via per within across upon toward towards new novel proposed provide provides provided significant significantly effect effects impact role associated relationship relationships`.split(/\s+/));
+
+function englishTokens(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[^a-z\s-]/g, ' ')
+    .split(/[\s-]+/)
+    .map((w) => w.trim())
+    .filter((w) => w.length >= 3 && w.length <= 24 && !EN_STOPWORDS.has(w) && !/^\d+$/.test(w));
+}
+
+function keyOf(term) { return term.toLowerCase(); }
+
+/**
+ * 从所选文献的英文摘要 + 作者关键词构造可视化数据。
+ * 词云权重 = 词在多少篇文献出现 + 词频；关键词字段额外加权，因为它是作者自己的主题标注。
+ * 图谱用「共享高权词」做轻量聚类：相似度达到阈值的文献归为一簇，簇间共享词多则连线。
+ */
+export function buildVisualizationFromPapers(papers) {
+  const list = (Array.isArray(papers) ? papers : []).filter(Boolean).slice(0, 50);
+  const docs = list.map((paper, i) => {
+    const keywords = Array.isArray(paper?.keywords) ? paper.keywords : [];
+    const counts = new Map();
+    const bump = (word, weight) => counts.set(keyOf(word), (counts.get(keyOf(word)) || 0) + weight);
+    for (const word of englishTokens(paper?.abstract)) bump(word, 1);
+    for (const word of englishTokens(keywords.join(' '))) bump(word, 3);
+    // 作者关键词里的短语整体也进词云：比拆成单词更接近作者想表达的主题
+    for (const phrase of keywords) {
+      const text = keyOf(clean(phrase));
+      if (/^[a-z][a-z\s-]{2,79}$/.test(text)) bump(text, 15);
+    }
+    for (const word of englishTokens(paper?.title)) bump(word, 1);
+    return { index: i + 1, counts, terms: new Set([...counts.keys()].sort((a, b) => counts.get(b) - counts.get(a)).slice(0, 14)) };
+  });
+
+  const global = new Map();
+  for (const doc of docs) {
+    for (const [term, weight] of doc.counts) global.set(term, (global.get(term) || 0) + Math.min(20, weight));
+  }
+  const ranked = [...global.entries()].sort((a, b) => b[1] - a[1]).slice(0, 40);
+  const maxScore = ranked[0]?.[1] || 1;
+  const keywords = ranked.map(([text, score]) => ({
+    text,
+    weight: Math.max(1, Math.min(10, Math.round(1 + 9 * Math.sqrt(score / maxScore)))),
+  }));
+
+  // 轻量聚类：按共享 top-term 的 Jaccard 相似度归类，保证每个节点都能落到真实文献
+  const clusters = [];
+  for (const doc of docs) {
+    let best = null;
+    let bestSim = 0;
+    for (const cluster of clusters) {
+      const union = new Set([...cluster.terms, ...doc.terms]);
+      if (!union.size) continue;
+      const inter = [...doc.terms].filter((t) => cluster.terms.has(t)).length;
+      const sim = inter / union.size;
+      if (sim > bestSim) { bestSim = sim; best = cluster; }
+    }
+    if (best && bestSim >= 0.12) {
+      best.papers.push(doc.index);
+      for (const t of doc.terms) best.terms.add(t);
+    } else {
+      clusters.push({ papers: [doc.index], terms: new Set(doc.terms) });
+    }
+  }
+  const labelOf = (terms) => [...terms].slice(0, 3).join(' ').replace(/\b\w/g, (c) => c.toUpperCase());
+  const nodes = clusters.slice(0, 8).map((cluster, i) => ({
+    id: `c${i + 1}`,
+    label: labelOf(cluster.terms) || `Topic ${i + 1}`,
+    type: 'theme',
+    summary: `Papers sharing ${[...cluster.terms].slice(0, 5).join(', ')}`,
+    papers: cluster.papers,
+  }));
+  const edges = [];
+  for (let i = 0; i < nodes.length; i += 1) {
+    for (let j = i + 1; j < nodes.length; j += 1) {
+      const a = clusters[i].terms;
+      const b = clusters[j].terms;
+      const inter = [...a].filter((t) => b.has(t)).length;
+      const union = new Set([...a, ...b]).size || 1;
+      const sim = inter / union;
+      if (sim < 0.06) continue;
+      edges.push({ source: nodes[i].id, target: nodes[j].id, weight: Math.max(1, Math.min(5, Math.round(sim * 20))), label: 'shared keywords' });
+    }
+  }
+  return {
+    keywords,
+    nodes,
+    edges: edges.slice(0, 20),
+    clusters: nodes.map((n) => ({
+      name: n.label,
+      summary: n.summary,
+      keywords: n.summary.replace(/^Papers sharing /, '').split(', ').slice(0, 5),
+      papers: n.papers,
+    })),
+  };
+}
+
+/** 模型只给了部分可视化数据时补齐：不覆盖模型已经给出的英文词 / 节点 / 连线 */
+export function applyVisualizationFallback(analysis, papers) {
+  const fallback = buildVisualizationFromPapers(papers);
+  if (!analysis?.visualization) return analysis;
+  const viz = analysis.visualization;
+  if (!(viz.keywords || []).length) viz.keywords = fallback.keywords;
+  if (!(viz.nodes || []).length || !(viz.edges || []).length) {
+    if (!(viz.nodes || []).length) viz.nodes = fallback.nodes;
+    if (!(viz.edges || []).length) viz.edges = fallback.edges;
+  }
+  if (!(analysis.clusters || []).length && fallback.clusters.length) analysis.clusters = fallback.clusters;
+  return analysis;
 }
 
 /** 有内容就算「分析成功」：模型只回了一段 overview 也算，不能因为缺 gaps 就整份丢掉 */

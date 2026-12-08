@@ -18,7 +18,7 @@ const API = 'https://api.openalex.org/works';
 const SELECT = [
   'id', 'doi', 'display_name', 'publication_year', 'publication_date',
   'abstract_inverted_index', 'authorships', 'primary_location', 'cited_by_count',
-  'type', 'language', 'open_access', 'best_oa_location', 'primary_topic',
+  'type', 'language', 'open_access', 'best_oa_location', 'primary_topic', 'keywords',
 ].join(',');
 
 /** 检索字段：值即 OpenAlex 的 filter 键 */
@@ -30,6 +30,17 @@ export const SEARCH_FIELDS = [
   { id: 'keyword', label: '关键词 / 主题', key: 'keyword.search' },
   { id: 'author', label: '作者', key: 'raw_author_name.search' },
 ];
+
+/** 索引式检索的前缀别名：TI:"..." AND AB:"..."，界面提示也用这一份 */
+export const INDEX_FIELD_ALIASES = [
+  { aliases: ['ALL', 'DEFAULT', 'DEF'], field: 'default', label: '全部字段' },
+  { aliases: ['TI', 'TITLE'], field: 'title', label: '标题' },
+  { aliases: ['TA', 'TITLE_ABSTRACT'], field: 'title_abstract', label: '标题+摘要' },
+  { aliases: ['AB', 'ABSTRACT'], field: 'abstract', label: '摘要' },
+  { aliases: ['KW', 'KEYWORD'], field: 'keyword', label: '关键词' },
+  { aliases: ['AU', 'AUTHOR'], field: 'author', label: '作者' },
+];
+const FIELD_BY_ALIAS = new Map(INDEX_FIELD_ALIASES.flatMap((item) => item.aliases.map((a) => [a, item.field])));
 
 // 只保留期刊论文：article = 研究论文，review = 期刊综述。
 // 预印本 / 会议论文 / 图书章节都不收，避免用户勾选后才发现不是正式发表文献。
@@ -91,6 +102,78 @@ export function topicPhrases(keywords) {
   return out;
 }
 
+/** 检索词 chip：{field, value}，只保留有值的项，多个同字段词用 AND 串起来 */
+export function normalizeTerm(raw, index = 0) {
+  const value = clean(raw?.value ?? raw?.text ?? raw).replace(/^["'“”]+|["'“”]+$/g, '').slice(0, MAX_PHRASE);
+  const field = SEARCH_FIELDS.some((f) => f.id === raw?.field) ? raw.field : 'default';
+  if (!value) return null;
+  return { id: clean(raw?.id) || `q${index + 1}`, field, value };
+}
+
+/** 按逻辑词切开，但忽略引号内部的 AND / OR / | / 换行 */
+function splitLogical(text, operator) {
+  const out = [];
+  let buf = '';
+  let quote = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      buf += ch;
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '“' || ch === '”') { quote = ch === '“' ? '”' : ch === '”' ? '“' : ch; buf += ch; continue; }
+    const rest = text.slice(i);
+    const isWord = operator === 'AND'
+      ? /^(?:AND|&&|\+)\b/i.test(rest) || rest.startsWith('+')
+      : /^(?:OR|\|)\b/i.test(rest) || rest.startsWith('|') || ch === '\n' || ch === '\r';
+    if (isWord) {
+      const word = /^(?:AND|OR|&&|\|\||\+)/i.exec(rest)?.[0] || (ch === '\n' || ch === '\r' ? '\n' : '');
+      out.push(buf);
+      buf = '';
+      i += Math.max(0, word.length - 1);
+      continue;
+    }
+    buf += ch;
+  }
+  out.push(buf);
+  return out.map((s) => clean(s)).filter(Boolean);
+}
+
+/**
+ * 索引式检索：把 `TI:"machine learning" AND AB:"causal inference"` 这样的表达式
+ * 解析成带字段的检索词组。换行 / OR 表示「另起一组分别检索后合并」，AND 表示组内同时满足。
+ */
+export function parseIndexQuery(raw) {
+  const text = str(raw).trim();
+  if (!text) return [];
+  const groups = [];
+  for (const line of splitLogical(text, 'OR').slice(0, MAX_TOPICS)) {
+    const terms = [];
+    for (const token of splitLogical(line, 'AND')) {
+      const match = /^(ALL|DEFAULT|DEF|TI|TITLE|TA|TITLE_ABSTRACT|AB|ABSTRACT|KW|KEYWORD|AU|AUTHOR)\s*[:=]\s*([\s\S]+)$/i.exec(token);
+      const field = match ? FIELD_BY_ALIAS.get(match[1].toUpperCase()) || 'default' : 'default';
+      const value = clean(match ? match[2] : token).replace(/^["'“”]+|["'“”]+$/g, '').slice(0, MAX_PHRASE);
+      if (!value) continue;
+      const term = normalizeTerm({ field, value }, terms.length);
+      if (term) terms.push(term);
+      if (terms.length >= 8) break;
+    }
+    if (!terms.length) continue;
+    groups.push({
+      id: `idx${groups.length + 1}`,
+      name: terms[0].value.slice(0, 40),
+      keywords: terms.map((t) => t.value).join(','),
+      field: 'default',
+      terms,
+      indexQuery: line,
+      exclude: '',
+      enabled: true,
+    });
+  }
+  return groups;
+}
+
 /** 词组 → OpenAlex 能识别的短语（带空格就加引号，避免被拆成松散的词袋） */
 function quotePhrase(phrase) {
   const text = clean(phrase).replace(/"/g, '');
@@ -100,14 +183,22 @@ function quotePhrase(phrase) {
 
 /** 单个主题的规范化：前端传什么都要能兜住 */
 export function normalizeTopic(raw, index = 0) {
-  const keywords = clean(raw?.keywords ?? raw?.query ?? '');
+  const terms = (Array.isArray(raw?.terms) ? raw.terms : [])
+    .map((t, i) => normalizeTerm(t, i))
+    .filter(Boolean)
+    .slice(0, 8);
+  const keywords = terms.length
+    ? terms.map((t) => t.value).join(',')
+    : clean(raw?.keywords ?? raw?.query ?? '');
   const field = SEARCH_FIELDS.some((f) => f.id === raw?.field) ? raw.field : 'default';
   return {
     id: clean(raw?.id) || `t${index + 1}`,
-    name: clean(raw?.name) || keywords.split(/[,;，；\n]/)[0].slice(0, 40) || `主题 ${index + 1}`,
+    name: clean(raw?.name) || keywords.split(/[,;，；\n]/)[0].slice(0, 40) || `检索组 ${index + 1}`,
     keywords,
     exclude: clean(raw?.exclude),
     field,
+    ...(terms.length ? { terms } : {}),
+    ...(clean(raw?.indexQuery) ? { indexQuery: clean(raw.indexQuery) } : {}),
     enabled: raw?.enabled !== false,
   };
 }
@@ -140,13 +231,34 @@ export function normalizeFilters(raw = {}) {
  */
 export function buildQuery(topic, filters) {
   const f = normalizeFilters(filters);
-  const phrases = topicPhrases(topic?.keywords).map(quotePhrase).filter(Boolean);
   const fieldKey = (SEARCH_FIELDS.find((x) => x.id === topic?.field) || SEARCH_FIELDS[0]).key;
-  const search = phrases.join(' AND ');
+  // 新结构：每个检索词自带字段（索引式）。同字段的词 AND 到一个 filter，
+  // 默认字段的词走 search 参数；旧结构（一个字符串 + 一个字段）照样兼容。
+  const terms = (Array.isArray(topic?.terms) ? topic.terms : [])
+    .map((t, i) => normalizeTerm(t, i))
+    .filter(Boolean);
+  const searchParts = [];
+  const byField = new Map();
+  if (terms.length) {
+    for (const term of terms) {
+      const key = (SEARCH_FIELDS.find((x) => x.id === term.field) || SEARCH_FIELDS[0]).key;
+      const phrase = quotePhrase(term.value);
+      if (!phrase) continue;
+      if (key === 'default.search') searchParts.push(phrase);
+      else byField.set(key, [...(byField.get(key) || []), phrase]);
+    }
+  } else {
+    const phrases = topicPhrases(topic?.keywords).map(quotePhrase).filter(Boolean);
+    if (phrases.length) {
+      if (fieldKey === 'default.search') searchParts.push(...phrases);
+      else byField.set(fieldKey, phrases);
+    }
+  }
+  const search = searchParts.join(' AND ');
 
   const filterParts = [];
   // 「全部字段」走 search 参数（服务端按相关度打分），指定字段只能走 filter 的 xxx.search 键
-  if (search && fieldKey !== 'default.search') filterParts.push(`${fieldKey}:${search}`);
+  for (const [key, phrases] of byField) filterParts.push(`${key}:${phrases.join(' AND ')}`);
   if (f.yearFrom && f.yearTo) filterParts.push(`publication_year:${f.yearFrom}-${f.yearTo}`);
   else if (f.yearFrom) filterParts.push(`publication_year:>${f.yearFrom - 1}`);
   else if (f.yearTo) filterParts.push(`publication_year:<${f.yearTo + 1}`);
@@ -227,12 +339,18 @@ export function parseWork(item) {
   const openalexId = clean(item.ids?.openalex || item.id).replace(/^https?:\/\/openalex\.org\//i, '');
   const url = oaUrl || landUrl || (doi ? `https://doi.org/${doi}` : '') || (openalexId ? `https://openalex.org/${openalexId}` : '');
   const authorLine = authors.length > 3 ? `${authors.slice(0, 3).join('，')} 等 ${authors.length} 人` : authors.join('，');
+  // OpenAlex 的作者关键词 / 主题标签：摘要之外最重要的检索信号，图谱与词云都要用
+  const keywords = (Array.isArray(item.keywords) ? item.keywords : [])
+    .map((k) => clean(k?.display_name || k?.id || '').replace(/^https?:\/\/openalex\.org\/keyword\//i, ''))
+    .filter(Boolean)
+    .slice(0, 12);
   return {
     id: openalexId ? `oa:${openalexId}` : `tt:${title.slice(0, 60).toLowerCase()}`,
     openalexId,
     doi,
     title,
     abstract,
+    keywords,
     hasAbstract: abstract.length >= 60,
     year: Number(item.publication_year) || 0,
     date: clean(item.publication_date),
@@ -430,7 +548,7 @@ export async function searchTopics(topics, filters, deps = {}) {
 /** 「用同一组关键词去网页上看」的跳转地址（百度学术 / X-MOL 服务端都拿不到，只能交给浏览器） */
 export function linksFor(topics) {
   const query = (Array.isArray(topics) ? topics : [])
-    .flatMap((t) => topicPhrases(t?.keywords))
+    .flatMap((t) => (Array.isArray(t?.terms) && t.terms.length ? t.terms.map((x) => x.value) : topicPhrases(t?.keywords)))
     .slice(0, 3)
     .join(' ');
   if (!query) return { query: '', baidu: '', xmol: '' };

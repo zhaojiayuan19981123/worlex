@@ -8,6 +8,7 @@ import test from 'node:test';
 import {
   ANALYSIS_MODES, buildAnalysisMessages, describePaper, hasAnalysisContent,
   normalizeAnalysis, normalizeMode, parseAnalysisJson,
+  buildVisualizationFromPapers, applyVisualizationFallback,
 } from '../src/directionAnalyze.js';
 
 const paper = (i, extra = {}) => ({
@@ -166,6 +167,35 @@ test('模型换了字段名（summary / method / papers）也能落到标准结�
   assert.equal(out.directions[0].contribution, '贡献');
   assert.equal(out.clusters[0].name, '簇');
   assert.deepEqual(out.cautions, ['单条字符串']);
+});
+
+test('提示词：英文词云与主题图谱必须来自摘要与作者关键词', () => {
+  const messages = buildAnalysisMessages({ papers: [paper(1)] });
+  const sys = messages[0].content;
+  assert.match(sys, /只能来自所给英文摘要与作者关键词/);
+  assert.match(sys, /词云关键词是英文词云的唯一数据来源/);
+  assert.match(sys, /主题图谱要反映「文献之间」的关系/);
+  assert.match(buildAnalysisMessages({ papers: [paper(1, { keywords: ['digital transformation'] })] })[1].content, /作者关键词：digital transformation/);
+});
+
+test('摘要与关键词兜底：模型漏给可视化时仍能生成英文词云和主题聚类连线', () => {
+  const papers = [
+    paper(1, { abstract: 'digital transformation and firm performance '.repeat(8), keywords: ['digital transformation', 'firm performance'] }),
+    paper(2, { abstract: 'digital transformation and firm performance '.repeat(8), keywords: ['digital transformation'] }),
+    paper(3, { abstract: 'carbon neutrality and green innovation '.repeat(8), keywords: ['carbon neutrality', 'green innovation'] }),
+  ];
+  const viz = buildVisualizationFromPapers(papers);
+  assert.ok(viz.keywords.length > 3);
+  assert.ok(viz.keywords.every((k) => !/[\u4e00-\u9fff]/.test(k.text)));
+  assert.equal(viz.keywords[0].text, 'digital transformation');
+  assert.ok(viz.nodes.length >= 1);
+  assert.ok(viz.nodes.every((n) => n.papers.length));
+  assert.ok(viz.edges.length >= 1);
+
+  const analysis = normalizeAnalysis({ overview: '概述' }, { paperCount: 3 });
+  applyVisualizationFallback(analysis, papers);
+  assert.deepEqual(analysis.visualization.keywords.map((k) => k.text), viz.keywords.map((k) => k.text));
+  assert.equal(analysis.clusters[0].name, viz.nodes[0].label);
 });
 
 test('内容判定：只有 overview 也算成功，全空才算失败', () => {

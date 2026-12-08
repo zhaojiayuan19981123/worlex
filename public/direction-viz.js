@@ -173,7 +173,7 @@
     const dots = nodes.map((n) => {
       const base = radiusOf(n);
       const label = n.label.length > 22 ? `${n.label.slice(0, 21)}…` : n.label;
-      return `<g><circle cx="${n.x.toFixed(1)}" cy="${n.y.toFixed(1)}" r="${base}" fill="var(--surface)" stroke="${tone[n.type]}" stroke-width="2"/>
+      return `<g><title>${esc(`${n.label}${n.summary ? ` — ${n.summary}` : ''}${n.papers.size ? ` (papers: ${[...n.papers].join(', ')})` : ''}`)}</title><circle cx="${n.x.toFixed(1)}" cy="${n.y.toFixed(1)}" r="${base}" fill="var(--surface)" stroke="${tone[n.type]}" stroke-width="2"/>
         <text x="${n._label.x.toFixed(1)}" y="${n._label.y.toFixed(1)}" text-anchor="${n._label.anchor}" font-size="11"
           fill="var(--text-2)" style="fill:var(--text-2)" stroke="var(--surface)" stroke-width="3" paint-order="stroke">${esc(label)}</text></g>`;
     }).join('');

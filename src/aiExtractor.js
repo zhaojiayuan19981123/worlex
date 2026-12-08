@@ -4,7 +4,7 @@
 // 实证类字段（2026-10 重做）按「导入时间 → 书目 → 摘要 → 逐层解析」的顺序组织，
 // 与文献中心的表格列（public/app.js 的 TYPE_ORDER）、详情抽屉、字段配置弹窗共用同一顺序：
 //   导入时间(importedAt，系统写入)  标题  作者  期刊/会议  年份  DOI  关键词  摘要
-//   研究问题  科学问题  研究对象（样本）  核心结论  作用机制（为什么）  边界条件／异质性
+//   理论  研究问题  科学问题  研究对象（样本）  核心结论  作用机制（为什么）  边界条件／异质性
 //   研究方法  研究设计  构念  自变量  因变量  调节变量  中介变量  控制变量
 //   批判性思考  我的思考(thoughts，用户手写)
 //   对文献综述有什么用  研究空白
@@ -31,8 +31,9 @@ const SCIENCE_QUESTION_NOTE = `- scienceQuestion（科学问题）：这篇论�
   科学问题指向它所属的知识缺口；两者不能写成同义重复。如果原文没有明确上升到一般性表述，
   就写「原文未明确陈述科学问题」并给出你从研究问题反推的那一层（标明「基于原文的归纳」）。`;
 
-// 实证类专属：从「问题 → 科学问题 → 样本 → 结论 → 机制 → 边界 → 方法 → 设计 → 构念 → 评价 → 用途 → 空白」
+// 实证类专属：从「理论 → 问题 → 科学问题 → 样本 → 结论 → 机制 → 边界 → 方法 → 设计 → 构念 → 评价 → 用途 → 空白」
 const EMPIRICAL_FIELDS = [
+  'theory',             // 理论（只回答文章用了什么理论，单行）
   'researchQuestion',   // 研究问题（一段大白话）
   'scienceQuestion',    // 科学问题（更一般的那一层）
   'researchObject',     // 研究对象（样本）
@@ -69,9 +70,10 @@ const ALGORITHM_FIELDS = [
   'dataset', 'metrics', 'researchField',
 ];
 
-// 旧版字段：已从两套文库的界面里移出，但**必须留在存储字段集里** ——
+// 旧版字段：已从部分文库界面里移出，但**必须留在存储字段集里** ——
 //   ① 老记录里这些字段已有内容，从 FIELDS 里删掉就等于「升级即丢数据」；
 //   ② 成果管理「论文 → 已出版发行」的详情分组仍在引用它们（见 src/achievementFields.js）。
+// theory 现在同时是实证类的正式解析字段，FIELDS 会去重；这里保留只为兼容其他类型的历史记录。
 // 解析时只写当前类型实际产出的字段（见 server.js parseRecord），所以历史值不会被空串覆盖。
 const LEGACY_FIELDS = ['background', 'summary', 'innovation', 'theory', 'results', 'conclusion'];
 
@@ -158,6 +160,7 @@ const empiricalRole = (lang) => `【角色与任务】
 10) 按论文类型调整：理论、质性、综述、方法类论文不要硬套实验变量与统计检验；确实不适用的地方写「不适用」并说明原因。`;
 
 const EMPIRICAL_FIELD_SPEC = `【逐字段要求】
+- theory（理论）：只回答这篇文章所使用的理论是什么。只给理论名称（中文译名 + 英文原名，例如「计划行为理论（Theory of Planned Behavior）」），多个理论用顿号或分号隔开；不要解释理论内容、不要写为什么用它、不要列引用出处、不要写「本文未使用理论」以外的评价。原文没有明确使用任何理论时写「原文未报告」。这是单行字段，不能换行或分段。
 - researchQuestion（研究问题）：一段 120-220 字的大白话。讲清现实或理论上的困惑、作者到底想搞明白什么、涉及哪些人或什么情境、为什么这件事重要。把问题讲明白，而不是复述标题或直接给答案。少用行话，不要编例子。区分「原文明确提出的研究问题」与「你根据全文重构的问题」。
 ${SCIENCE_QUESTION_NOTE}
 - researchObject（研究对象）：目标总体、实际样本或语料、分析单位、情境、国家地区、时间范围、数据来源、抽样或招募方式、纳入排除标准。分清招募数、保留数、人数、组织数、观测数与重复测量数；多研究论文逐个研究分开写。综述写纳入的文献范围与检索覆盖；理论文章写建模对象，并把样本量标为「不适用」。
@@ -222,7 +225,7 @@ ${SCIENCE_QUESTION_NOTE}
 
 // 实证类要 AI 产出的键（严格按界面字段顺序）
 const EMPIRICAL_JSON_KEYS = [
-  'title', 'authors', 'journal', 'year', 'doi', 'keywords', 'abstract',
+  'title', 'authors', 'journal', 'year', 'doi', 'keywords', 'abstract', 'theory',
   'researchQuestion', 'scienceQuestion', 'researchObject', 'coreFindings', 'mechanism', 'boundaryConditions',
   'method', 'researchDesign', 'constructs',
   'independentVar', 'dependentVar', 'moderatorVar', 'mediatorVar', 'controlVar',
@@ -265,7 +268,7 @@ export function buildPrompt(docType, lang = '简体中文') {
    · 每个段落开头空两格（两个全角空格：　　）；
    · 不要用 "- " 无序列表、不要用 1) 2) 3) 编号、不要用 # 标题、不要用 Markdown 表格与代码块；
      要并列的就另起一段，段与段之间同样空一行。
-{{VARRULE}}7) 例外：title / authors / journal / year / doi 这五个列字段必须是单行纯文本（见【公共字段】），
+{{VARRULE}}7) 例外：title / authors / journal / year / doi / theory 这些列字段必须是单行纯文本（见【公共字段】与【逐字段要求】），
    abstract 单成一段即可 —— 它们要进表格列，不能出现换行与列表。
 8) 篇幅：researchQuestion / scienceQuestion 各一段 100-220 字；其余字段按信息量给，宁可少而实，不要为凑字数重复。
 

@@ -1,3 +1,40 @@
+## v3.4.0：方向分析检索重做、实证类新增「理论」、英文词云与主题图谱（2026-12-08）
+
+### 需求
+
+1. 实证类文库的文献解析字段里加入「理论」，只回答文章用了什么理论。
+2. 方向分析去掉「拟研究方向」模板，支持多个检索词，并支持索引式检索。
+3. 用户选候选文献后，用大模型分析研究方向，给出英文词云图与主题聚类 / 连接关系图谱。
+4. 去掉「数据分析」按钮，按 iOS 简约风格重做方向分析界面。
+
+### 一、实证类「理论」字段
+
+- `src/aiExtractor.js` 把 `theory` 放进 `EMPIRICAL_FIELDS` / `EMPIRICAL_JSON_KEYS`，提示词限定为只给理论名称（中文译名 + 英文原名），多个用顿号或分号，原文未报告写「原文未报告」，且与 `title` 等列字段一样保持单行。
+- `public/app.js` 的字段定义与 `TYPE_ORDER.empirical` 同步插入「理论」；`LEGACY_FIELDS` 继续保留 `theory`，老记录不会因升级被清掉。
+- `test/ai-extractor-fields.test.mjs` 同步字段清单与断言。
+
+### 二、方向分析检索
+
+- `src/directionSearch.js` 新增 `INDEX_FIELD_ALIASES` / `parseIndexQuery()`：`TI:` / `TA:` / `AB:` / `KW:` / `AU:` / `ALL:` 可指定字段，`AND` 表示组内同时满足，`OR` 或换行表示分组分别检索再合并；`normalizeTopic()` 保留 `terms` / `indexQuery`。
+- `public/direction.js` 把原来的模板下拉与单一主题输入改成 chip 式多检索词 + 多个检索组，新增「字段表达式」输入；`Ctrl/⌘ + Enter` 直接检索。
+- 移除模板选择、CSV 数据分析按钮与对应面板；`src/directionRoutes.js` 的 `/meta` 不再下发 `researchTemplates`，保存的候选文献保留英文摘要与关键词。
+
+### 三、候选文献分析与可视化
+
+- `src/directionAnalyze.js` 的提示词要求模型基于英文摘要与作者关键词产出研究方向；`visualization` 的 `keywords` / 节点 / 连线标签一律英文，且只能来自摘要与关键词。
+- 新增 `buildVisualizationFromPapers()` / `applyVisualizationFallback()`：模型不给或给不全时，本地从摘要 + 作者关键词统计英文词频、构建主题聚类与连接关系，避免报告页空白。
+- `public/direction-viz.js` 与 `public/direction.js` 的说明文案同步为「英文词云 + 主题图谱」。
+
+### 四、UI
+
+- `public/direction.css` 用 iOS 风格 token 重写：分组卡片、圆角、细分隔、弱阴影、亮 / 暗主题一致；`public/direction.js` 重排侧栏与报告区，保留执行记录、翻译、模型选择等既有能力。
+- 浏览器实测：页面渲染、添加检索词 / 检索组、字段表达式输入均正常，无明显溢出或截断。
+
+### 五、验证
+
+- 全量 `node --test` 通过（1099 / 1099）。
+- 相关测试：`ai-extractor-fields` / `direction-analyze` / `direction-search` / `direction-http` / `direction-v29` / `direction-v30` / `direction-v31` / `direction-wiring` 均通过。
+
 ## v3.2.4：一句话被版面切成两截时，整段送翻译再按比例回分（2026-11-30）
 
 ### 需求

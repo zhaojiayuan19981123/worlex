@@ -10,11 +10,12 @@
 
 import { randomUUID } from 'node:crypto';
 import {
-  DEFAULT_FILTERS, MAX_TOPICS, MAX_RESULTS, SEARCH_FIELDS, SORTS, WORK_TYPES,
+  DEFAULT_FILTERS, MAX_TOPICS, MAX_RESULTS, SEARCH_FIELDS, SORTS, WORK_TYPES, INDEX_FIELD_ALIASES,
   normalizeFilters, normalizeTopic, searchTopics, linksFor, topicPhrases,
 } from './directionSearch.js';
 import {
   ANALYSIS_MODES, buildAnalysisMessages, parseAnalysisJson, normalizeAnalysis, hasAnalysisContent, normalizeMode,
+  applyVisualizationFallback,
 } from './directionAnalyze.js';
 import { queryPublicationRank, formatRank, isWosCoreRank } from './easyscholar.js';
 import { translateSegments } from './academicTranslate.js';
@@ -64,6 +65,7 @@ function slimPaper(paper) {
     doi: paper.doi || '',
     title: paper.title || '',
     abstract: str(paper.abstract).slice(0, SAVED_ABSTRACT),
+    keywords: Array.isArray(paper.keywords) ? paper.keywords.slice(0, 12) : [],
     year: paper.year || 0,
     date: paper.date || '',
     authors: Array.isArray(paper.authors) ? paper.authors.slice(0, 12) : [],
@@ -287,6 +289,7 @@ export function registerDirectionRoutes(app, {
 
   const meta = {
     fields: SEARCH_FIELDS,
+    indexFields: INDEX_FIELD_ALIASES,
     types: WORK_TYPES,
     sorts: SORTS,
     modes: ANALYSIS_MODES,
@@ -853,7 +856,12 @@ async function runAnalysis({
     if (!hasAnalysisContent(analysis)) {
       throw new Error('模型返回了空的空白 / 方向列表，请重试或换模型');
     }
-    validate('done', `保留 ${(analysis.gaps || []).length} 个研究空白、${(analysis.directions || []).length} 个方向；不等于事实核验`);
+    // 模型偶尔漏给 visualization：用词本身来自摘要与作者关键词的本地兜底补齐，
+    // 保证「英文词云 + 主题图谱」不会因模型格式跑偏而整块消失。
+    const vizBefore = JSON.stringify([analysis.visualization.keywords.length, analysis.visualization.nodes.length, analysis.clusters.length]);
+    applyVisualizationFallback(analysis, papers);
+    const vizAfter = JSON.stringify([analysis.visualization.keywords.length, analysis.visualization.nodes.length, analysis.clusters.length]);
+    validate('done', `保留 ${(analysis.gaps || []).length} 个研究空白、${(analysis.directions || []).length} 个方向；${vizBefore !== vizAfter ? '英文词云 / 图谱已按摘要与关键词补齐；' : ''}不等于事实核验`);
     job.analysis = analysis;
     const save = job.trace.start('Worlex', '保存分析报告', '本地方向分析会话');
     try {

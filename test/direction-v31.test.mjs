@@ -209,3 +209,20 @@ test('前端接线：专业输入框与纯英文可视化调用已接上', async
   assert.doesNotMatch(viz, /p\.titleZh/);
   assert.match(css, /\.dir-major-input/);
 });
+
+test('前端接线：多检索词 chip / 索引式检索已接上，模板与数据分析入口已移除', async () => {
+  const js = await read('public/direction.js');
+  const css = await read('public/direction.css');
+  assert.match(js, /data-dir="add-term"/);
+  assert.match(js, /data-dir="term-input"/);
+  assert.match(js, /data-dir="del-term"/);
+  assert.match(js, /data-dir="index-query"/);
+  assert.match(js, /parseIndexQueryLocal/);
+  assert.match(js, /classList\.add\('dir-view'\)/);
+  assert.doesNotMatch(js, /data-dir="template"/);
+  assert.doesNotMatch(js, /data-dirtab="data"/);
+  assert.doesNotMatch(js, /数据分析/);
+  assert.match(css, /\.dir-term-chip/);
+  assert.match(css, /\[data-theme="dark"\] \.dir-view/);
+  assert.match(css, /prefers-reduced-motion/);
+});

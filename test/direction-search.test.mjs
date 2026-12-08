@@ -10,7 +10,7 @@ import test from 'node:test';
 
 import {
   DEFAULT_FILTERS, MAX_RESULTS, MAX_TOPICS,
-  buildQuery, buildUrl, normalizeFilters, normalizeTopic, parseWork, reconstructAbstract,
+  buildQuery, buildUrl, normalizeFilters, normalizeTopic, parseIndexQuery, parseWork, reconstructAbstract,
   searchTopic, searchTopics, stripDoi, titleKey, topicPhrases, linksFor, workKey,
 } from '../src/directionSearch.js';
 
@@ -324,4 +324,33 @@ test('跳转链接：把各主题前几个词拼成一次查询（百度学术 /
   assert.match(links.baidu, /^https:\/\/xueshu\.baidu\.com\/s\?wd=/);
   assert.match(links.xmol, /^https:\/\/www\.x-mol\.com\/paper\/search\/q\?option=/);
   assert.equal(linksFor([]).query, '');
+});
+
+test('索引式检索：TI/AB/KW 前缀按字段拆分，AND 组内同时满足', () => {
+  const groups = parseIndexQuery('TI:"machine learning" AND AB:"causal inference" AND KW:recommendation');
+  assert.equal(groups.length, 1);
+  assert.deepEqual(groups[0].terms.map((t) => t.field), ['title', 'abstract', 'keyword']);
+  assert.deepEqual(groups[0].terms.map((t) => t.value), ['machine learning', 'causal inference', 'recommendation']);
+  const q = buildQuery(normalizeTopic(groups[0]), DEFAULT_FILTERS);
+  assert.equal(q.search, '', '带字段前缀的词全部走 filter，不占默认 search');
+  assert.ok(q.filter.includes('title.search:"machine learning"'));
+  assert.ok(q.filter.includes('abstract.search:"causal inference"'));
+  assert.ok(q.filter.includes('keyword.search:recommendation'));
+  const twoTerms = parseIndexQuery('AB:"causal inference" AND AB:mechanism')[0];
+  assert.ok(buildQuery(normalizeTopic(twoTerms), DEFAULT_FILTERS).filter.includes('abstract.search:"causal inference" AND mechanism'));
+});
+
+test('索引式检索：换行 / OR 拆成多个检索组，混合字段回落全部字段', () => {
+  const groups = parseIndexQuery('TI:graph\nAB:recommendation OR federated learning');
+  assert.equal(groups.length, 3);
+  assert.deepEqual(groups[0].terms, [{ id: 'q1', field: 'title', value: 'graph' }]);
+  assert.deepEqual(groups[1].terms.map((t) => t.field), ['abstract']);
+  assert.deepEqual(groups[2].terms.map((t) => t.field), ['default']);
+  assert.equal(groups[2].terms[0].value, 'federated learning');
+});
+
+test('作者关键词从 OpenAlex keywords 里取出来，供摘要图谱使用', () => {
+  const raw = work({ title: 'Keyword paper' });
+  raw.keywords = [{ display_name: 'digital transformation' }, { display_name: 'firm performance' }];
+  assert.deepEqual(parseWork(raw).keywords, ['digital transformation', 'firm performance']);
 });

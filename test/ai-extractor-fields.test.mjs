@@ -19,10 +19,10 @@ import {
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-// 实证类的 24 个解析字段（不含导入时间与我的思考）
+// 实证类的 25 个解析字段（不含导入时间与我的思考）
 const EMPIRICAL_KEYS = [
   // v2.1.0：titleZh 是英文标题的中文译名，作为标题单元格的第二行显示，不是独立列
-  'title', 'titleZh', 'authors', 'journal', 'year', 'doi', 'keywords', 'abstract',
+  'title', 'titleZh', 'authors', 'journal', 'year', 'doi', 'keywords', 'abstract', 'theory',
   'researchQuestion', 'scienceQuestion', 'researchObject', 'coreFindings', 'mechanism', 'boundaryConditions',
   'method', 'researchDesign', 'constructs',
   'independentVar', 'dependentVar', 'moderatorVar', 'mediatorVar', 'controlVar',
@@ -58,6 +58,15 @@ test('实证类新增五个变量字段：自变量 / 因变量 / 调节变量 /
   assert.equal(FIELD_LABELS.moderatorVar, '调节变量');
   assert.equal(FIELD_LABELS.mediatorVar, '中介变量');
   assert.equal(FIELD_LABELS.controlVar, '控制变量');
+});
+
+test('理论字段只回答文章用了什么理论，不解释、不评价、不换行', () => {
+  const p = buildPrompt('empirical', '简体中文');
+  assert.match(p, /theory（理论）：只回答这篇文章所使用的理论是什么/);
+  assert.match(p, /不要解释理论内容/);
+  assert.match(p, /多个理论用顿号或分号隔开/);
+  assert.match(p, /单行字段，不能换行或分段/);
+  assert.match(p, /title \/ authors \/ journal \/ year \/ doi \/ theory/);
 });
 
 test('五个变量字段只要干净的变量名：不要解释、不要假设、不要结果、不要前缀', () => {

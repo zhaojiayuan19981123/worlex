@@ -76,10 +76,13 @@ test('v2.9：等级 / 分页 / 翻译的接线都在', () => {
   assert.match(read('../src/directionSearch.js'), /primary_location\.source\.is_core:true/);
 });
 
-test('样式：全部走主题 token，没有写死颜色', () => {
-  // 允许 color-mix / transparent / 关键字，但不允许 #rrggbb 或 rgb( 字面量
-  const literals = css.match(/#[0-9a-fA-F]{3,8}\b|rgba?\(/g) || [];
-  assert.deepEqual(literals, [], `direction.css 里有写死颜色：${literals.join(', ')}`);
+test('样式：颜色只在语义 token 定义处出现，组件一律 var()', () => {
+  // iOS 语义 token 本身必须给浅色/深色/护眼三套具体值；组件选择器里不允许写死颜色。
+  const lines = css.split(/\r?\n/).filter((line) => !/^\s*--ios-/.test(line));
+  const componentCss = lines.join('\n');
+  const literals = componentCss.match(/#[0-9a-fA-F]{3,8}\b|rgba?\(/g) || [];
+  assert.deepEqual(literals, [], `direction.css 组件里有写死颜色：${literals.join(', ')}`);
   assert.match(css, /\.dir-shell\s*\{/);
   assert.match(css, /@media \(max-width: 1080px\)/);
+  assert.match(css, /\[data-theme="dark"\] \.dir-view/);
 });

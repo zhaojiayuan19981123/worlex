@@ -63,6 +63,7 @@
     sessions: [],
     session: null,
     // 侧栏编辑区（与已保存会话解耦：改条件不该立刻改掉历史）
+    // 一个 topic = 一个检索组；组内的 terms（字段 + 检索词）按 AND 合并，组之间取并集。
     topics: [],
     filters: { ...DEFAULT_FILTERS },
     tab: 'papers',
@@ -70,8 +71,6 @@
     job: null,
     liveTrace: null,
     sideTraces: new Map(),
-    csvSummary: null,
-    csvBusy: false,
     pollTimer: null,
     selection: new Set(),
     expanded: new Set(),
@@ -101,6 +100,7 @@
 
   function mount(container) {
     S.container = container;
+    container.classList.add('dir-view');
     if (!S.mounted) {
       container.innerHTML = skeleton();
       S.mounted = true;
@@ -120,97 +120,124 @@
   }
 
   function skeleton() {
+    const fieldOptions = (S.meta?.fields || [
+      { id: 'default', label: '全部字段' }, { id: 'title', label: '仅标题' },
+      { id: 'abstract', label: '仅摘要' }, { id: 'keyword', label: '关键词' },
+    ]).map((f) => `<option value="${esc(f.id)}">${esc(f.label)}</option>`).join('');
     return `
       <div class="dir-shell">
         <aside class="dir-side">
-          <div class="dir-side-head">
-            <div class="dir-side-title">检索条件</div>
-            <select class="dir-history" data-dir="history" title="历史检索"><option value="">历史检索…</option></select>
+          <div class="ios-page-head">
+            <div>
+              <h1>方向分析</h1>
+              <p>检索文献 · 勾选候选 · 归纳研究方向</p>
+            </div>
+            <select class="dir-history ios-history" data-dir="history" aria-label="历史检索" title="历史检索"><option value="">历史检索…</option></select>
           </div>
-          <label class="dir-template-label" for="dir-research-template">拟研究方向</label>
-          <select id="dir-research-template" class="dir-select dir-template" data-dir="template"><option value="">选择研究模板…</option></select>
-          <div class="dir-topics" data-dir-topics></div>
-          <button class="btn btn-sm dir-add-topic" data-dir="add-topic">＋ 添加主题</button>
-          <div class="dir-adv">
-            <details data-dir-adv>
-              <summary>高级检索</summary>
-              <div class="dir-adv-body">
-                <div class="dir-adv-row">
-                  <label>年份</label>
-                  <input class="dir-num" type="number" min="1900" max="${nowYear + 1}" placeholder="起" data-filter="yearFrom">
-                  <span>–</span>
-                  <input class="dir-num" type="number" min="1900" max="${nowYear + 1}" placeholder="止" data-filter="yearTo">
-                </div>
-                <div class="dir-adv-row">
-                  <label>最低被引</label>
-                  <input class="dir-num" type="number" min="0" step="10" placeholder="0" data-filter="minCitations">
-                  <label class="dir-inline-check"><input type="checkbox" data-filter="onlyWithAbstract" checked> 只保留有摘要</label>
-                </div>
-                <div class="dir-scope-note">仅英文期刊论文（含综述）；预印本、会议论文、非核心来源不纳入</div>
-                <div class="dir-adv-row">
-                  <label>排序</label>
-                  <select class="dir-select" data-filter="sort">
-                    <option value="relevance">相关度</option>
-                    <option value="cited">引用数</option>
-                    <option value="recent">最新发表</option>
-                  </select>
-                  <label>每主题</label>
-                  <input class="dir-num" type="number" min="5" max="50" step="5" value="30" data-filter="perTopic">
-                </div>
-                <label class="dir-inline-check"><input type="checkbox" data-filter="includeRetracted"> 包含已撤稿文献</label>
+
+          <section class="ios-group">
+            <div class="ios-group-title">检索词</div>
+            <div class="ios-card">
+              <div class="ios-row ios-term-entry">
+                <select class="dir-select ios-select" data-dir="term-field" aria-label="检索字段">${fieldOptions}</select>
+                <input class="dir-term-input" data-dir="term-input" aria-label="输入检索词" placeholder="输入检索词，回车添加" autocomplete="off">
+                <button class="ios-add" data-dir="add-term" aria-label="添加检索词" title="添加检索词">＋</button>
               </div>
-            </details>
-          </div>
+              <div class="dir-topics" data-dir-topics></div>
+            </div>
+            <button class="ios-text-btn" data-dir="add-topic">＋ 添加检索组</button>
+          </section>
+
+          <details class="ios-group ios-adv" data-dir-adv>
+            <summary>索引式检索</summary>
+            <div class="ios-card">
+              <label class="ios-field-label" for="dir-index-query">字段表达式</label>
+              <textarea id="dir-index-query" class="ios-textarea" rows="3" data-dir="index-query"
+                placeholder="TI:&quot;machine learning&quot; AND AB:&quot;causal inference&quot;&#10;KW:recommendation OR AU:Smith"></textarea>
+              <p class="ios-hint">字段：ALL / TI / TA / AB / KW / AU。AND = 同时包含；OR 或换行 = 另起一组检索。</p>
+              <button class="ios-text-btn" data-dir="parse-index">解析并添加为检索词</button>
+            </div>
+          </details>
+
+          <details class="ios-group ios-adv" data-dir-adv-filters>
+            <summary>筛选条件</summary>
+            <div class="ios-card">
+              <div class="ios-row">
+                <label for="dir-year-from">年份</label>
+                <div class="ios-row-inline">
+                  <input id="dir-year-from" class="dir-num ios-input" type="number" min="1900" max="${nowYear + 1}" placeholder="起" data-filter="yearFrom">
+                  <span>–</span>
+                  <input class="dir-num ios-input" type="number" min="1900" max="${nowYear + 1}" placeholder="止" data-filter="yearTo" aria-label="截止年份">
+                </div>
+              </div>
+              <div class="ios-row">
+                <label for="dir-min-citations">最低被引</label>
+                <input id="dir-min-citations" class="dir-num ios-input" type="number" min="0" step="10" placeholder="0" data-filter="minCitations">
+              </div>
+              <div class="ios-row">
+                <label for="dir-sort">排序</label>
+                <select id="dir-sort" class="dir-select ios-select" data-filter="sort">
+                  <option value="relevance">相关度</option>
+                  <option value="cited">引用数</option>
+                  <option value="recent">最新发表</option>
+                </select>
+              </div>
+              <div class="ios-row">
+                <label for="dir-per-topic">每组篇数</label>
+                <input id="dir-per-topic" class="dir-num ios-input" type="number" min="5" max="50" step="5" value="30" data-filter="perTopic">
+              </div>
+              <label class="ios-check"><input type="checkbox" data-filter="onlyWithAbstract" checked> 只保留有摘要</label>
+              <label class="ios-check"><input type="checkbox" data-filter="includeRetracted"> 包含已撤稿文献</label>
+              <p class="ios-hint dir-scope-note">仅英文期刊论文（含综述）；预印本、会议论文、非核心来源不纳入。</p>
+            </div>
+          </details>
+
           <div class="dir-side-foot">
-            <button class="btn btn-primary dir-search-btn" data-dir="search">检索文献</button>
+            <button class="ios-primary" data-dir="search">检索文献</button>
             <div class="dir-jump">
               <span>去网页看：</span>
-              <button class="dir-link" data-dir="jump-baidu">百度学术</button>
-              <button class="dir-link" data-dir="jump-xmol">X-MOL</button>
+              <button class="ios-text-btn" data-dir="jump-baidu">百度学术</button>
+              <button class="ios-text-btn" data-dir="jump-xmol">X-MOL</button>
             </div>
           </div>
         </aside>
 
         <main class="dir-main">
-          <div class="dir-main-head">
+          <div class="ios-toolbar">
             <div class="seg-tabs dir-tabs">
               <button class="seg-tab active" data-dirtab="papers">候选文献 <span class="dir-count" data-dir-count>0</span></button>
               <button class="seg-tab" data-dirtab="report">分析报告</button>
               <button class="seg-tab" data-dirtab="trace">执行记录</button>
-              <button class="seg-tab" data-dirtab="data">数据分析</button>
             </div>
             <div class="tb-spacer"></div>
-            <label class="dir-inline-check dir-all"><input type="checkbox" data-dir="select-all"> 全选（前50）</label>
-            <button class="btn btn-sm" data-dir="select-top50" title="一键勾选前 50 篇候选文献（单次分析上限）">一键选前 50 篇</button>
+            <label class="dir-inline-check dir-all"><input type="checkbox" data-dir="select-all"> 全选</label>
+          </div>
+          <div class="ios-action-bar">
+            <button class="ios-text-btn" data-dir="select-top50" title="一键勾选前 50 篇候选文献">一键选前 50 篇</button>
             <span class="dir-selcount" data-dir-selcount>已选 0 / 50 篇</span>
-            <select class="dir-select dir-translate-engine" data-dir="translate-engine" title="翻译引擎（不使用大模型）"><option value="">翻译引擎：自动</option></select>
-            <button class="btn btn-sm" data-dir="translate-selected" title="用翻译引擎把勾选文献的标题与摘要译成中文">翻译成中文</button>
-            <button class="btn btn-sm hidden" data-dir="cancel-translate">取消翻译</button>
-            <select class="dir-select" data-dir="mode" title="分析口径">
+            <button class="ios-text-btn" data-dir="clear-selection">清空勾选</button>
+            <div class="tb-spacer"></div>
+            <select class="dir-select ios-select dir-translate-engine" data-dir="translate-engine" aria-label="翻译引擎" title="翻译引擎（不使用大模型）"><option value="">翻译引擎：自动</option></select>
+            <button class="ios-secondary" data-dir="translate-selected" title="用翻译引擎把勾选文献的标题与摘要译成中文">翻译成中文</button>
+            <button class="ios-secondary hidden" data-dir="cancel-translate">取消翻译</button>
+            <select class="dir-select ios-select" data-dir="mode" aria-label="分析口径" title="分析口径">
               <option value="both">空白 + 方向</option>
               <option value="gap">只找空白</option>
               <option value="direction">只给方向</option>
             </select>
             <div id="dirModelRow" class="ai-model-row dir-model-row"></div>
-            <button class="btn btn-primary dir-run" data-dir="analyze">开始分析</button>
-            <button class="btn dir-cancel hidden" data-dir="cancel">取消</button>
+            <button class="ios-primary dir-run" data-dir="analyze">开始分析</button>
+            <button class="ios-secondary hidden" data-dir="cancel">取消</button>
           </div>
           <div class="dir-context-row">
             <label for="dir-major">我的专业</label>
             <input id="dir-major" class="dir-major-input" data-dir="major" maxlength="160" placeholder="例如：管理科学与工程 / 数据挖掘 / 金融科技">
-            <span>填写后，大模型会结合你的专业背景解释研究空白、细化研究方向与执行步骤</span>
+            <span>填后会结合你的专业背景细化研究方向</span>
           </div>
           <div class="dir-banner hidden" data-dir-banner></div>
           <div class="dir-pane" data-dirpane="papers"></div>
           <div class="dir-pane hidden" data-dirpane="report"></div>
           <div class="dir-pane hidden" data-dirpane="trace"></div>
-          <div class="dir-pane hidden" data-dirpane="data">
-            <div class="dir-data">
-              <label class="dir-template-label" for="dir-csv">本地 CSV（UTF-8，最大 2 MiB）</label>
-              <input id="dir-csv" type="file" accept=".csv,text/csv" data-dir="csv">
-              <div data-dir-data-summary></div>
-            </div>
-          </div>
         </main>
       </div>`;
   }
@@ -222,7 +249,14 @@
     S.container.addEventListener('change', onChange);
     S.container.addEventListener('input', onInput);
     S.container.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && e.target?.matches?.('.dir-topic-kw') && (e.ctrlKey || e.metaKey)) { e.preventDefault(); doSearch(); }
+      if (e.key !== 'Enter') return;
+      if (e.target?.matches?.('[data-dir="term-input"]')) {
+        e.preventDefault();
+        addTermsFromInput();
+      } else if (e.target?.matches?.('[data-dir="index-query"]') && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        parseIndexInput();
+      }
     });
   }
 
@@ -237,6 +271,9 @@
       const name = action.dataset.dir;
       if (name === 'add-topic') { addTopic(); return; }
       if (name === 'del-topic') { removeTopic(action.closest('[data-topic-id]')?.dataset.topicId); return; }
+      if (name === 'add-term') { addTermsFromInput(); return; }
+      if (name === 'del-term') { removeTerm(action.closest('[data-topic-id]')?.dataset.topicId, action.dataset.termId); return; }
+      if (name === 'parse-index') { parseIndexInput(); return; }
       if (name === 'search') { doSearch(); return; }
       if (name === 'analyze') { doAnalyze(); return; }
       if (name === 'cancel') { cancelAnalyze(); return; }
@@ -277,20 +314,6 @@
 
   function onChange(event) {
     const target = event.target;
-    if (target.matches('[data-dir="csv"]')) {
-      if (target.files?.[0]) profileCsv(target.files[0]);
-      target.value = '';
-      return;
-    }
-    if (target.matches('[data-dir="template"]')) {
-      const template = S.meta?.researchTemplates?.find((item) => item.id === target.value);
-      target.value = '';
-      if (!template) return;
-      if (currentTopics().length && !window.confirm('用此模板替换当前编辑区的检索主题？历史记录不会立即更改。')) return;
-      S.topics = template.topics.map((topic) => ({ ...topic }));
-      renderTopics();
-      return;
-    }
     if (target.matches('[data-dir="history"]')) {
       if (S.busy) return;
       const id = target.value;
@@ -344,11 +367,10 @@
       return;
     }
     const topicId = target.closest('[data-topic-id]')?.dataset.topicId;
-    if (topicId && (target.matches('[data-topic-name]') || target.matches('[data-topic-kw]') || target.matches('[data-topic-exclude]'))) {
+    if (topicId && (target.matches('[data-topic-name]') || target.matches('[data-topic-exclude]'))) {
       const topic = S.topics.find((t) => t.id === topicId);
       if (!topic) return;
       if (target.matches('[data-topic-name]')) topic.name = target.value;
-      if (target.matches('[data-topic-kw]')) topic.keywords = target.value;
       if (target.matches('[data-topic-exclude]')) topic.exclude = target.value;
     }
   }
@@ -392,7 +414,7 @@
       const data = await api(`/api/direction/session/${encodeURIComponent(id)}`);
       S.session = data.session;
       S.meta = data.meta || S.meta;
-      S.topics = (data.session.topics || []).map((t, i) => ({ id: t.id || `t${i + 1}`, name: t.name || `主题 ${i + 1}`, keywords: t.keywords || '', exclude: t.exclude || '', field: t.field || 'default' }));
+      S.topics = (data.session.topics || []).map((t, i) => normalizeTopicData(t, i));
       if (!S.topics.length) S.topics = [blankTopic()];
       S.filters = { ...DEFAULT_FILTERS, ...(data.session.filters || {}) };
       if (data.session.major) {
@@ -415,28 +437,156 @@
     }
   }
 
-  function blankTopic() {
-    const n = S.topics.length + 1;
-    return { id: `t${Date.now().toString(36)}${n}`, name: `主题 ${n}`, keywords: '', exclude: '', field: 'default' };
+  const uid = (prefix) => `${prefix}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+
+  function blankTopic(index = S.topics.length + 1) {
+    return { id: uid('t'), name: `检索组 ${index}`, keywords: '', exclude: '', field: 'default', terms: [], indexQuery: '' };
+  }
+
+  /** 老会话 / 旧结构：把逗号分隔的关键词转成带字段的检索词 chip */
+  function normalizeTopicData(raw, index = 0) {
+    const terms = Array.isArray(raw?.terms) && raw.terms.length
+      ? raw.terms.map((t, i) => ({ id: t.id || `q${i + 1}`, field: t.field || 'default', value: String(t.value ?? '').trim() })).filter((t) => t.value)
+      : String(raw?.keywords || raw?.query || '').split(/[,;，；\n\r]+/).map((value, i) => ({ id: `q${i + 1}`, field: raw?.field || 'default', value: value.trim() })).filter((t) => t.value);
+    return {
+      id: String(raw?.id || uid('t')),
+      name: String(raw?.name || `检索组 ${index + 1}`).slice(0, 40),
+      keywords: terms.map((t) => t.value).join(','),
+      exclude: String(raw?.exclude || ''),
+      field: 'default',
+      terms: terms.slice(0, 8),
+      indexQuery: String(raw?.indexQuery || ''),
+    };
+  }
+
+  function ensureTopic() {
+    if (!S.topics.length) S.topics = [blankTopic(1)];
+    return S.topics[0];
   }
 
   function addTopic() {
-    if (S.topics.length >= (S.meta?.limits?.maxTopics || 6)) { toast(`最多 ${S.meta?.limits?.maxTopics || 6} 个主题`, 'error'); return; }
+    if (S.topics.length >= (S.meta?.limits?.maxTopics || 6)) { toast(`最多 ${S.meta?.limits?.maxTopics || 6} 个检索组`, 'error'); return; }
     S.topics = [...S.topics, blankTopic()];
     renderTopics();
   }
 
   function removeTopic(id) {
     if (!id) return;
-    if (S.topics.length <= 1) { toast('至少保留一个主题', 'error'); return; }
+    if (S.topics.length <= 1) { toast('至少保留一个检索组', 'error'); return; }
     S.topics = S.topics.filter((t) => t.id !== id);
     renderTopics();
   }
 
+  function addTerms(values, field = 'default', topicIndex = 0) {
+    const topic = S.topics[topicIndex] || ensureTopic();
+    const fieldOk = (S.meta?.fields || []).some((f) => f.id === field);
+    let added = 0;
+    for (const raw of values) {
+      const value = String(raw ?? '').replace(/^["'“”]+|["'“”]+$/g, '').replace(/\s+/g, ' ').trim().slice(0, 80);
+      if (!value || topic.terms.some((t) => t.value.toLowerCase() === value.toLowerCase())) continue;
+      if (topic.terms.length >= 8) { toast('每组最多 8 个检索词', 'warn'); break; }
+      topic.terms.push({ id: uid('q'), field: fieldOk ? field : 'default', value });
+      added += 1;
+    }
+    if (!added) return 0;
+    if (!topic.name || /^检索组/.test(topic.name)) topic.name = topic.terms[0].value.slice(0, 40);
+    topic.keywords = topic.terms.map((t) => t.value).join(',');
+    renderTopics();
+    return added;
+  }
+
+  function addTermsFromInput() {
+    const input = $('[data-dir="term-input"]');
+    const field = $('[data-dir="term-field"]')?.value || 'default';
+    const values = String(input?.value || '').split(/[,;，；\n\r]+/);
+    if (!String(input?.value || '').trim()) { toast('先输入一个检索词', 'warn'); input?.focus(); return; }
+    if (addTerms(values, field, 0)) {
+      input.value = '';
+      input.focus();
+    }
+  }
+
+  function removeTerm(topicId, termId) {
+    const topic = S.topics.find((t) => t.id === topicId);
+    if (!topic) return;
+    topic.terms = topic.terms.filter((t) => t.id !== termId);
+    topic.keywords = topic.terms.map((t) => t.value).join(',');
+    renderTopics();
+  }
+
+  /** 按引号切分逻辑词：引号内部的 AND / OR 不当作分隔符 */
+  function splitRespectQuotes(text, separator) {
+    const out = [];
+    let buf = '';
+    let quote = '';
+    for (const ch of String(text || '')) {
+      if (quote) {
+        buf += ch;
+        if (ch === quote) quote = '';
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; buf += ch; continue; }
+      if (separator.test(ch)) { out.push(buf); buf = ''; continue; }
+      buf += ch;
+    }
+    out.push(buf);
+    return out;
+  }
+
+  function parseIndexQueryLocal(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return [];
+    const alias = { ALL: 'default', DEFAULT: 'default', DEF: 'default', TI: 'title', TITLE: 'title', TA: 'title_abstract', TITLE_ABSTRACT: 'title_abstract', AB: 'abstract', ABSTRACT: 'abstract', KW: 'keyword', KEYWORD: 'keyword', AU: 'author', AUTHOR: 'author' };
+    const groups = [];
+    // 换行先拆成 OR 组，再处理行内 OR
+    for (const line of text.split(/[\n\r]+/)) {
+      for (const part of splitRespectQuotes(line, /[|]/)) {
+        const terms = [];
+        for (const token of splitRespectQuotes(part, /\s|\+/)) {
+          const cleaned = token.trim();
+          if (!cleaned || /^(?:AND|OR)$/i.test(cleaned)) continue;
+          const m = /^(ALL|DEFAULT|DEF|TI|TITLE|TA|TITLE_ABSTRACT|AB|ABSTRACT|KW|KEYWORD|AU|AUTHOR)\s*[:=]\s*(.+)$/i.exec(cleaned);
+          const value = String(m ? m[2] : cleaned).replace(/^["'“”]+|["'“”]+$/g, '').trim();
+          if (!value) continue;
+          terms.push({ id: uid('q'), field: m ? (alias[m[1].toUpperCase()] || 'default') : 'default', value });
+        }
+        if (terms.length) groups.push(terms);
+      }
+    }
+    return groups;
+  }
+
+  function parseIndexInput() {
+    const box = $('[data-dir="index-query"]');
+    const groups = parseIndexQueryLocal(box?.value);
+    if (!groups.length) { toast('没解析出检索词，请检查表达式', 'warn'); return; }
+    const max = S.meta?.limits?.maxTopics || 6;
+    let addedGroups = 0;
+    for (const terms of groups) {
+      if (S.topics.length >= max) break;
+      const topic = blankTopic(S.topics.length + 1);
+      topic.terms = terms.slice(0, 8);
+      topic.keywords = topic.terms.map((t) => t.value).join(',');
+      topic.name = topic.terms[0].value.slice(0, 40);
+      topic.indexQuery = box.value;
+      S.topics.push(topic);
+      addedGroups += 1;
+    }
+    if (!addedGroups) { toast(`最多 ${max} 个检索组，请先删掉一些`, 'warn'); return; }
+    renderTopics();
+    box.value = '';
+    toast(`已添加 ${addedGroups} 个检索组`, 'ok');
+  }
+
   function currentTopics() {
     return S.topics
-      .map((t) => ({ ...t, keywords: String(t.keywords || '').trim() }))
-      .filter((t) => t.keywords);
+      .map((t) => ({
+        ...t,
+        id: t.id,
+        terms: (t.terms || []).map((term) => ({ id: term.id, field: term.field || 'default', value: String(term.value || '').trim() })).filter((term) => term.value),
+        keywords: (t.terms || []).map((term) => String(term.value || '').trim()).filter(Boolean).join(','),
+      }))
+      .filter((t) => t.terms.length);
   }
 
   const visiblePapers = () => (S.session?.papers || []);
@@ -501,9 +651,6 @@
   function render() {
     if (!S.root) return;
     renderTopics();
-    const templates = $('[data-dir="template"]');
-    if (templates) templates.innerHTML = '<option value="">选择研究模板…</option>' + (S.meta?.researchTemplates || []).map((item) =>
-      `<option value="${esc(item.id)}">${esc(item.label)}</option>`).join('');
     renderFilters();
     renderHistory();
     renderLinks();
@@ -514,20 +661,23 @@
   function renderTopics() {
     const box = $('[data-dir-topics]');
     if (!box) return;
+    const fieldLabel = (id) => (S.meta?.fields || []).find((f) => f.id === id)?.label || '全部字段';
     box.innerHTML = S.topics.map((topic, index) => `
-      <div class="dir-topic" data-topic-id="${esc(topic.id)}">
+      <section class="dir-topic" data-topic-id="${esc(topic.id)}">
         <div class="dir-topic-head">
-          <input class="dir-topic-name" data-topic-name value="${esc(topic.name || `主题 ${index + 1}`)}" maxlength="40" title="主题名称（只影响显示）">
-          ${S.topics.length > 1 ? '<button class="dir-topic-del" data-dir="del-topic" title="删除这个主题">×</button>' : ''}
+          <input class="dir-topic-name" data-topic-name value="${esc(topic.name || `检索组 ${index + 1}`)}" maxlength="40" aria-label="检索组名称">
+          ${S.topics.length > 1 ? '<button class="dir-topic-del" data-dir="del-topic" aria-label="删除这个检索组" title="删除这个检索组">×</button>' : ''}
         </div>
-        <textarea class="dir-topic-kw" data-topic-kw rows="2" placeholder="关键词：多个词用逗号分隔 = 必须同时包含，如 large language model, recommendation">${esc(topic.keywords)}</textarea>
-        <div class="dir-topic-row">
-          <select class="dir-select" data-topic-field title="在哪些字段里检索">
-            ${(S.meta?.fields || [{ id: 'default', label: '全部字段' }]).map((f) => `<option value="${esc(f.id)}"${topic.field === f.id ? ' selected' : ''}>${esc(f.label)}</option>`).join('')}
-          </select>
-          <input class="dir-topic-ex" data-topic-exclude value="${esc(topic.exclude || '')}" placeholder="排除词（可留空）" title="标题或摘要里出现这些词就丢弃；多个用逗号分隔">
+        <div class="dir-term-list">
+          ${topic.terms.length ? topic.terms.map((term) => `
+            <span class="dir-term-chip">
+              <span class="dir-term-field">${esc(fieldLabel(term.field))}</span>
+              <span class="dir-term-value">${esc(term.value)}</span>
+              <button class="dir-term-del" data-dir="del-term" data-term-id="${esc(term.id)}" aria-label="删除检索词 ${esc(term.value)}" title="删除检索词">×</button>
+            </span>`).join('') : '<span class="ios-hint">还没有检索词，在上方输入后回车添加。</span>'}
         </div>
-      </div>`).join('');
+        <input class="dir-topic-ex ios-mini-input" data-topic-exclude value="${esc(topic.exclude || '')}" placeholder="排除词（可选，多个用逗号分隔）" aria-label="排除词">
+      </section>`).join('');
   }
 
   function renderFilters() {
@@ -552,8 +702,7 @@
   }
 
   function renderLinks() {
-    const topics = currentTopics();
-    const keywords = topics.flatMap((t) => String(t.keywords).split(/[,;，；\n]+/)).map((s) => s.trim()).filter(Boolean).slice(0, 3).join(' ');
+    const keywords = currentTopics().flatMap((t) => t.terms.map((term) => term.value)).slice(0, 3).join(' ');
     S.linkQuery = keywords;
   }
 
@@ -626,7 +775,6 @@
     setTab(S.tab);
     if (S.tab === 'papers') renderPapers();
     else if (S.tab === 'report') renderReport();
-    else if (S.tab === 'data') renderCsv();
     else renderTrace();
   }
 
@@ -661,65 +809,6 @@
     const html = groups.map(([title, events]) => `<section class="dir-trace-group"><h3>${esc(title)}</h3>${renderEvents(events)}</section>`).join('')
       || '<div class="dir-trace-empty">暂无执行记录</div>';
     if (pane._traceHtml !== html) { pane.innerHTML = html; pane._traceHtml = html; }
-  }
-
-  async function profileCsv(file) {
-    if (S.csvBusy) return;
-    if (!/\.csv$/i.test(file.name) || file.size > 2 * 1024 * 1024) {
-      toast('请选择不超过 2 MiB 的 CSV 文件', 'error');
-      return;
-    }
-    S.csvBusy = true;
-    S.csvSummary = null;
-    const at = Date.now();
-    const label = '本地 CSV 分析';
-    const key = `csv-${at}`;
-    const step = { at, tool: '浏览器文件接口', action: '读取用户选定的文件', resource: file.name, status: 'running' };
-    const events = [step];
-    const update = () => updateSideTrace(key, label, events, null);
-    update();
-    renderCsv();
-    try {
-      const text = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
-      Object.assign(step, { status: 'done', elapsedMs: Date.now() - at, result: `读取 ${file.size} 字节` });
-      const local = { at: Date.now(), tool: 'Worlex', action: '调用本地统计接口', resource: 'POST /api/direction/data-profile', status: 'running' };
-      events.push(local);
-      update();
-      const response = await fetch('/api/direction/data-profile', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: file.name, text }),
-      });
-      const data = await response.json();
-      Object.assign(local, { status: response.ok ? 'done' : 'error', elapsedMs: Date.now() - local.at, result: `HTTP ${response.status}` });
-      events.push(...(data.events || []));
-      update();
-      if (!response.ok) throw new Error(data.error || 'CSV 统计失败');
-      S.csvSummary = data.summary;
-    } catch (error) {
-      if (step.status === 'running') {
-        Object.assign(step, { status: 'error', elapsedMs: Date.now() - at, result: '无法读取文件或文件不是 UTF-8' });
-      }
-      const pending = events.find((event) => event.status === 'running');
-      if (pending) Object.assign(pending, { status: 'error', elapsedMs: Date.now() - pending.at, result: '未收到可解析的本机响应' });
-      update();
-      toast(error.message, 'error');
-    } finally {
-      S.csvBusy = false;
-      renderCsv();
-    }
-  }
-
-  function renderCsv() {
-    const box = $('[data-dir-data-summary]');
-    if (!box) return;
-    const input = $('[data-dir="csv"]');
-    if (input) input.disabled = S.csvBusy;
-    const summary = S.csvSummary;
-    if (!summary) { box.textContent = S.csvBusy ? '正在统计…' : ''; return; }
-    const number = (value) => Number.isFinite(value) ? value.toLocaleString('zh-CN', { maximumSignificantDigits: 8 }) : '—';
-    box.innerHTML = `<p>${summary.rows} 行 · ${summary.columns.length} 列</p><div class="dir-data-scroll"><table>
-      <thead><tr><th>列名</th><th>缺失</th><th>数值</th><th>最小值</th><th>最大值</th><th>均值</th></tr></thead>
-      <tbody>${summary.columns.map((col) => `<tr><th scope="row">${esc(col.name)}</th><td>${col.missing}</td><td>${col.numeric}</td>
-        <td>${number(col.min)}</td><td>${number(col.max)}</td><td>${number(col.mean)}</td></tr>`).join('')}</tbody></table></div>`;
   }
 
   function banner(text, { tone = '', spin = false } = {}) {
@@ -802,11 +891,11 @@
     const samples = ['large language model, reasoning', 'graph neural network, recommendation', 'federated learning, privacy', '生成式对抗网络'];
     return `
       <div class="dir-empty">
-        <b>先填检索条件，再点左上角「检索文献」</b>
+        <b>先添加检索词，再点「检索文献」</b>
         <ol class="dir-steps">
-          <li>写 1~6 个主题；同一个主题里的词用逗号分隔 = 必须同时出现（AND），多个主题 = 分别检索后合并去重。</li>
-          <li>结果按主题轮转排列，勾选你要拿去做分析的那几篇（建议 8~30 篇，太少看不出空白）。</li>
-          <li>点「开始分析」，模型会按摘要找出研究空白并给出可执行的研究方向。</li>
+          <li>在左侧输入检索词后按回车；可选字段（全部 / 标题 / 摘要 / 关键词 / 作者）。同一组内的词按 AND 同时满足。</li>
+          <li>需要按字段写表达式时，展开「索引式检索」，例如 <code>TI:"machine learning" AND AB:"causal inference"</code>。</li>
+          <li>勾选候选文献（建议 8~30 篇），点「开始分析」：模型基于摘要与关键词给出研究方向、英文词云和主题图谱。</li>
         </ol>
         <div class="dir-samples">
           <span>试试：</span>
@@ -816,10 +905,8 @@
   }
 
   function applySample(text) {
-    if (!S.topics.length) S.topics = [blankTopic()];
-    S.topics[0].keywords = text;
-    S.topics[0].name = text.split(',')[0];
-    renderTopics();
+    S.topics = [blankTopic(1)];
+    addTerms(String(text).split(/[,;，；\n]+/), 'default', 0);
   }
 
   function renderReport() {
@@ -949,8 +1036,8 @@
           ? window.DirectionViz.graphSvg(a)
           : window.DirectionViz.wordCloudSvg(a)}</div>
         <p class="dir-viz-note">${S.vizTab === 'graph'
-          ? '节点与连线全部由大模型依据所选英文摘要生成，标签为英文；线越粗表示关系越强。'
-          : '关键词全部由大模型依据所选英文摘要生成（英文）；字号代表模型给出的重要程度。'}</p>
+          ? '节点与连线依据所选文献的英文摘要与作者关键词构建，标签为英文；线越粗表示主题关系越强。'
+          : '英文词云依据所选文献的英文摘要与作者关键词生成；字号代表概念的重要程度。'}</p>
       </section>` : '';
 
     pane.innerHTML = `
@@ -1128,7 +1215,7 @@
   async function doSearch() {
     if (S.busy) return;
     const topics = currentTopics();
-    if (!topics.length) { toast('请先填一个主题关键词', 'error'); $('[data-topic-kw]')?.focus(); return; }
+    if (!topics.length) { toast('请先添加一个检索词', 'error'); $('[data-dir="term-input"]')?.focus(); return; }
     S.busy = 'search';
     const traceId = typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : null;
     const trace = { kind: 'search', label: '本次检索', events: [] };
@@ -1159,7 +1246,7 @@
       trace.events = data.session.searchTrace || [];
       S.session = data.session;
       S.meta = data.meta || S.meta;
-      S.topics = (data.session.topics || []).map((t, i) => ({ id: t.id || `t${i + 1}`, name: t.name || `主题 ${i + 1}`, keywords: t.keywords || '', exclude: t.exclude || '', field: t.field || 'default' }));
+      S.topics = (data.session.topics || []).map((t, i) => normalizeTopicData(t, i));
       S.filters = { ...DEFAULT_FILTERS, ...(data.session.filters || {}) };
       // 重新检索后默认全选前 12 篇：用户通常就是想「先看看这批」的空白
       const keep = new Set((data.session.selected || []).filter((id) => (data.session.papers || []).some((p) => p.id === id)));
