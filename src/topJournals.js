@@ -20,7 +20,7 @@
 import { fetchCnJournalArticles } from './cnJournalFeed.js';
 import { fetchCnkiJournalArticles, CNKI_CODES } from './cnkiRss.js';
 import { fetchConferenceArticles } from './confFeed.js';
-import { fetchRssArticles } from './rssFeed.js';
+import { fetchRssArticles, normalizeFeedUrl, MAX_FEEDS_PER_JOURNAL } from './rssFeed.js';
 import { CCF_JOURNALS, CCF_CONFERENCES, ccfIdsOf, ccfIdsByCategory } from './ccfVenues.js';
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -178,20 +178,39 @@ export function createTopJournalState(value = {}) {
     ? value.deletedHistoryArticleIds : {};
   const feedSource = value?.feedOverrides && typeof value.feedOverrides === 'object' ? value.feedOverrides : {};
   const prefSource = value?.sourcePrefs && typeof value.sourcePrefs === 'object' ? value.sourcePrefs : {};
+  const rssSource = value?.rssFeeds && typeof value.rssFeeds === 'object' ? value.rssFeeds : {};
+  const deliverySource = value?.deliveries && typeof value.deliveries === 'object' ? value.deliveries : {};
+  // 用户订阅的 RSS / Atom：{ journalId: [{ url, label, enabled }] }
+  const rssFeeds = {};
+  for (const [journalId, list] of Object.entries(rssSource)) {
+    if (!ALL_JOURNALS.some((journal) => journal.id === journalId) || !Array.isArray(list)) continue;
+    const feeds = list.map((feed) => ({
+      url: normalizeFeedUrl(feed?.url),
+      label: String(feed?.label || '').slice(0, 80),
+      enabled: feed?.enabled !== false,
+    })).filter((feed) => feed.url).slice(0, MAX_FEEDS_PER_JOURNAL);
+    if (feeds.length) rssFeeds[journalId] = feeds;
+  }
+  // 已在投递历史 / 收藏里的 id 必须在跨源去重时保留，否则旧记录会变成“打不开的文章”
+  const protectedIds = new Set([
+    ...Object.values(deliverySource).flatMap((batch) => Array.isArray(batch?.items) ? batch.items.map((item) => item.articleId) : []),
+    ...Object.keys(favoriteSource),
+  ]);
   return {
     version: 2,
     selectedJournalIds: Array.isArray(value?.selectedJournalIds) ? [...new Set(value.selectedJournalIds.filter((id) => ALL_JOURNALS.some((j) => j.id === id)))] : [],
-    articles: Array.isArray(value?.articles) ? value.articles : [],
+    articles: dedupeArticleList(Array.isArray(value?.articles) ? value.articles : [], protectedIds),
     checkins: value?.checkins && typeof value.checkins === 'object' ? value.checkins : {},
-    deliveries: value?.deliveries && typeof value.deliveries === 'object' ? value.deliveries : {},
+    deliveries: deliverySource,
     sync: value?.sync && typeof value.sync === 'object' ? value.sync : {},
     favorites: Object.fromEntries(Object.entries(favoriteSource).filter(([id]) => typeof id === 'string' && id)),
     deletedHistoryArticleIds: Object.fromEntries(Object.entries(deletedSource).filter(([id]) => typeof id === 'string' && id)),
     // 用户自填的期刊目录页（只对中文刊有意义）：{ journalId: url }
     feedOverrides: Object.fromEntries(Object.entries(feedSource).filter(([id, url]) => typeof id === 'string' && /^https?:\/\//i.test(String(url || '')))),
-    // 用户按刊选的数据源：{ journalId: 'cnki' | 'site' }；缺省按刊自身 provider（有知网代码优先知网）
-    sourcePrefs: Object.fromEntries(Object.entries(prefSource).filter(([id, v]) => typeof id === 'string' && (v === 'cnki' || v === 'site'))),
-    preferences: { fillWithRecentUnseen: true, ...(value?.preferences || {}) },
+    rssFeeds,
+    // 用户按刊选的数据源：{ journalId: 'cnki' | 'site' | 'rss' }；缺省按刊自身 provider
+    sourcePrefs: Object.fromEntries(Object.entries(prefSource).filter(([id, v]) => typeof id === 'string' && (v === 'cnki' || v === 'site' || v === 'rss'))),
+    preferences: { fillWithRecentUnseen: true, autoSync: true, autoSyncHours: 6, lastAutoSyncAt: '', ...(value?.preferences || {}) },
   };
 }
 
@@ -203,20 +222,29 @@ export function createTopJournalState(value = {}) {
 export function catalogFor(stateInput) {
   const overrides = stateInput?.feedOverrides || {};
   const prefs = stateInput?.sourcePrefs || {};
+  const rssFeeds = stateInput?.rssFeeds || {};
   return ALL_JOURNALS.map((journal) => {
     const merged = overrides[journal.id] ? { ...journal, feedUrl: overrides[journal.id] } : journal;
     // 会议只有一条路：抓官网论文集目录
     if (merged.kind === 'conference') return { ...merged, sourceId: 'conf', sourcePref: '' };
+    // 用户明确选了 RSS 且确实订阅了地址：RSS 优先，Crossref / 知网退到备选
+    const feeds = Array.isArray(rssFeeds[journal.id]) ? rssFeeds[journal.id] : [];
+    if (prefs[journal.id] === 'rss' && feeds.length) {
+      return { ...merged, sourceId: 'rss', sourcePref: 'rss', rssFeeds: feeds };
+    }
     // 中文刊（NSFC A 类 + CCF 中文刊）可以在知网 RSS / 官网目录之间切换
     const switchable = merged.set === 'cnA' || (merged.set === 'ccf' && merged.language === 'zh');
-    if (!switchable) return { ...merged, sourceId: merged.provider === 'rss' ? 'rss' : 'crossref', sourcePref: '' };
-    const wanted = prefs[journal.id] === 'cnki' || prefs[journal.id] === 'site'
+    // 非中文刊不能切换「知网 / 官网目录」，但如果用户订阅了自己的 feed（例如从主页发现的
+    // Advance Articles），必须以订阅为准 —— 否则 JMLR 这种本来就靠 RSS 的刊会一直只读内置地址
+    if (!switchable) return { ...merged, ...(feeds.length ? { rssFeeds: feeds } : {}), sourceId: merged.provider === 'rss' ? 'rss' : 'crossref', sourcePref: prefs[journal.id] === 'rss' && feeds.length ? 'rss' : '' };
+    const wanted = ['cnki', 'site', 'rss'].includes(prefs[journal.id])
       ? prefs[journal.id]
       : (merged.provider === 'site' ? 'site' : 'cnki');
     let sourceId = wanted;
+    if (sourceId === 'rss' && !feeds.length) sourceId = merged.provider === 'rss' ? 'rss' : (merged.cnkiCode ? 'cnki' : 'site');
     if (sourceId === 'cnki' && !merged.cnkiCode) sourceId = 'site';
     if (sourceId === 'site' && !merged.feedUrl && merged.cnkiCode) sourceId = 'cnki';
-    return { ...merged, sourceId, sourcePref: prefs[journal.id] || '' };
+    return { ...merged, sourceId, sourcePref: prefs[journal.id] || '', ...(feeds.length ? { rssFeeds: feeds } : {}) };
   });
 }
 
@@ -240,10 +268,84 @@ function firstDate(message) {
   return '';
 }
 
+function normalizeDoi(value) {
+  return String(value || '').trim()
+    .replace(/^https?:\/\/(dx\.)?doi\.org\//i, '')
+    .replace(/^doi:\s*/i, '')
+    .toLowerCase();
+}
+
 function articleIdFor(item) {
-  const doi = String(item?.DOI || '').trim().toLowerCase();
+  const doi = normalizeDoi(item?.DOI);
   if (doi) return `doi:${doi}`;
   return `fallback:${String(item?.title?.[0] || '').trim().toLowerCase()}|${firstDate(item)}`;
+}
+
+/**
+ * 跨数据源判重口径：DOI 优先，其次「期刊 + 规范化标题」。
+ * Crossref 用 doi:… 做 id，官网 RSS 用 rss:<hash>，同一篇会在库里留下两条；
+ * 投递与“最新文章”都按这个键合并，才不会出现「同一篇反复推 / 列表里两条」。
+ */
+export function canonicalArticleKey(article) {
+  const doi = normalizeDoi(article?.doi || article?.DOI);
+  if (doi) return `doi:${doi}`;
+  const title = titleKeyOf(article?.title || article);
+  return article?.journalId ? `title:${article.journalId}|${title}` : `id:${article?.id || ''}`;
+}
+
+function articleIdentityKeys(article) {
+  const keys = new Set([canonicalArticleKey(article)]);
+  // DOI 与标题互为别名：先按标题入库、后来 RSS 补到 DOI 时也能认出是同一篇
+  const doi = normalizeDoi(article?.doi || article?.DOI);
+  const title = titleKeyOf(article?.title || article);
+  if (doi && title && article?.journalId) keys.add(`title:${article.journalId}|${title}`);
+  if (doi && title && !article?.journalId) keys.add(`title:${title}`);
+  return keys;
+}
+
+function mergeArticleMetadata(old, next) {
+  const sources = [...new Set([...(old?.sources || []), old?.source, next?.source].filter(Boolean))];
+  return {
+    ...old,
+    ...next,
+    id: old?.id || next?.id,
+    journalId: old?.journalId || next?.journalId,
+    journal: next?.journal || old?.journal || '',
+    title: next?.title || old?.title || '',
+    abstract: next?.abstract || old?.abstract || '',
+    authors: next?.authors?.length ? next.authors : (old?.authors || []),
+    affiliations: next?.affiliations?.length ? next.affiliations : (old?.affiliations || []),
+    doi: next?.doi || old?.doi || '',
+    originalUrl: next?.originalUrl || old?.originalUrl || '',
+    publishedAt: next?.publishedAt || old?.publishedAt || '',
+    // 日期精度跟着胜出的 publishedAt 走：Crossref 给到日，RSS 只给年份，合并后不能把「只知道年份」说成具体某天
+    datePrecision: next?.publishedAt ? (next?.datePrecision || '') : (old?.datePrecision || ''),
+    translations: old?.translations || next?.translations || {},
+    discoveredAt: old?.discoveredAt || next?.discoveredAt,
+    updatedAt: next?.updatedAt || old?.updatedAt || new Date().toISOString(),
+    sources,
+  };
+}
+
+/** 老数据可能已经跨源重复；读路径统一按同一口径折叠，且保留已投递 / 已收藏的那条 */
+export function dedupeArticleList(articles, protectedIds = new Set()) {
+  const groups = new Map();
+  const order = [];
+  for (const article of Array.isArray(articles) ? articles : []) {
+    if (!article || typeof article !== 'object') continue;
+    const key = canonicalArticleKey(article);
+    if (!groups.has(key)) { groups.set(key, []); order.push(key); }
+    groups.get(key).push(article);
+  }
+  const out = [];
+  for (const key of order) {
+    const group = groups.get(key);
+    const preferred = group.find((article) => protectedIds.has(article.id)) || group[0];
+    let merged = { ...preferred };
+    for (const article of group) if (article !== preferred) merged = mergeArticleMetadata(merged, article);
+    out.push(merged);
+  }
+  return out;
 }
 
 export function mapCrossrefWork(work, journal) {
@@ -272,22 +374,27 @@ export function mapCrossrefWork(work, journal) {
   };
 }
 
-function mergeArticles(existing, incoming) {
-  const byId = new Map(existing.map((article) => [article.id, article]));
-  for (const next of incoming) {
-    if (!next.title) continue;
-    const old = byId.get(next.id);
-    byId.set(next.id, {
-      ...old,
-      ...next,
-      abstract: next.abstract || old?.abstract || '',
-      authors: next.authors?.length ? next.authors : (old?.authors || []),
-      affiliations: next.affiliations?.length ? next.affiliations : (old?.affiliations || []),
-      translations: old?.translations || next.translations || {},
-      discoveredAt: old?.discoveredAt || next.discoveredAt,
-    });
+export function mergeArticles(existing, incoming) {
+  const result = new Map();
+  const byKey = new Map();
+  for (const article of existing) {
+    result.set(article.id, article);
+    for (const key of articleIdentityKeys(article)) byKey.set(key, article);
   }
-  return [...byId.values()]
+  for (const next of incoming) {
+    if (!next?.title) continue;
+    // 同一批里也可能有两个源报了同一篇：先查已合并结果，避免批内重复
+    const old = [...articleIdentityKeys(next)].map((key) => byKey.get(key)).find(Boolean);
+    if (old) {
+      const merged = mergeArticleMetadata(old, next);
+      result.set(old.id, merged);
+      for (const key of articleIdentityKeys(merged)) byKey.set(key, merged);
+    } else {
+      result.set(next.id, next);
+      for (const key of articleIdentityKeys(next)) byKey.set(key, next);
+    }
+  }
+  return [...result.values()]
     .sort((a, b) => String(b.publishedAt || '').localeCompare(String(a.publishedAt || '')) || String(b.discoveredAt || '').localeCompare(String(a.discoveredAt || '')))
     .slice(0, 6000);
 }
@@ -301,7 +408,12 @@ const SOURCE_LABEL = { crossref: 'Crossref', cnki: '知网 RSS', site: '期刊�
 /** 一个场馆这次要依次尝试的数据源：首选在前，失败自动退到备选 */
 function sourceAttempts(journal) {
   if (journal.kind === 'conference') return ['conf'];
-  if (journal.provider === 'rss') return ['rss'];
+  // 用户订阅了 RSS：先走 RSS，失败再退回该刊原本的数据源（Crossref / 知网 / 官网目录）
+  if (journal.sourceId === 'rss' || journal.provider === 'rss') {
+    const fallback = journal.language === 'zh' ? ['cnki', 'site'] : ['crossref'];
+    const usable = fallback.filter((source) => (source === 'cnki' ? Boolean(journal.cnkiCode) : source === 'site' ? Boolean(journal.feedUrl) : true));
+    return ['rss', ...usable];
+  }
   const switchable = journal.set === 'cnA' || (journal.set === 'ccf' && journal.language === 'zh');
   if (!switchable) return ['crossref'];
   const primary = journal.sourceId || journal.provider;
@@ -364,20 +476,34 @@ export async function syncJournals(stateInput, journalIds, { fetchImpl = globalT
             : sourceId === 'site'
               ? (journal.feedUrl || '')
               : sourceId === 'rss'
-                ? (journal.rssUrl || '')
+                ? (articles.meta?.urls || [journal.rssUrl].filter(Boolean)).join(' | ')
                 : sourceId === 'conf'
                   ? (articles.meta?.url || '')
                   : '';
+          // 把「哪个源没成功」写进 sync：订阅了 3 个 feed 只有 1 个 403，
+          // 或者 RSS 整体不可用而回退 Crossref，用户都要能看见，不能静默降级
+          const feedErrors = sourceId === 'rss' ? (articles.meta?.errors || []).filter(Boolean) : [];
+          const warningParts = [];
+          if (feedErrors.length) warningParts.push(`部分订阅源未成功：${feedErrors.join('；')}`);
+          if (errors.length) {
+            // 源名已经在「本次改用 X」里点明了，错误文本里的重复前缀去掉，别出现
+            // 「官网 RSS：Latest Issue Only：期刊官网 RSS 返回 HTTP 403」这种绕口的三层前缀
+            const reason = errors.join('；').replace(/期刊官网 RSS\s*/g, '');
+            warningParts.push(`${reason}，本次改用 ${SOURCE_LABEL[sourceId]}`);
+          }
+          const warning = warningParts.join('；');
           state.sync[id] = {
             lastSuccessAt: new Date().toISOString(),
             sourceId,
             source: SOURCE_LABEL[sourceId],
             sourceUrl,
+            feedLabels: sourceId === 'rss' ? (articles.meta?.labels || []).filter(Boolean) : [],
             edition: sourceId === 'conf' ? String(articles.meta?.year || '') : '',
             count: articles.length,
             error: '',
+            ...(warning ? { warning } : {}),
           };
-          synced.push({ journalId: id, count: articles.length, provider: sourceId });
+          synced.push({ journalId: id, count: articles.length, provider: sourceId, ...(warning ? { warning } : {}) });
           done = true;
           break;
         } catch (error) {
@@ -414,19 +540,21 @@ function deliveredIdsFor(state, journalId) {
  * 所以投递时再按「期刊 + 规范化标题」判一次重。
  */
 function titleKeyOf(article) {
-  return String(article?.title || '')
+  return String(article?.title || article || '')
+    .replace(/<[^>]*>/g, ' ')
     .replace(/[\s\u3000]+/g, '')
-    .replace(/[“”"‘’'']/g, '')
+    .replace(/[“”"‘’'’:,;.!?()\[\]{}<>\/\\\-–—]/g, '')
     .toLowerCase();
 }
 
-function deliveredTitleKeys(state) {
+function deliveredIdentityKeys(state) {
   const keys = new Set();
   const byId = new Map(state.articles.map((article) => [article.id, article]));
   for (const batch of Object.values(state.deliveries)) {
     for (const entry of batch?.items || []) {
       const article = byId.get(entry.articleId);
-      if (article?.title) keys.add(`${entry.journalId}|${titleKeyOf(article)}`);
+      if (!article) continue;
+      for (const key of articleIdentityKeys(article)) keys.add(key);
     }
   }
   return keys;
@@ -446,15 +574,15 @@ export function checkInAndCreateDelivery(stateInput, { date = dayKey(), perJourn
     : { date, createdAt: now, items: [], shortages: [] };
   const addedEntries = [];
   const shortages = [];
-  const deliveredTitles = deliveredTitleKeys(state);
+  const deliveredKeys = deliveredIdentityKeys(state);
   for (const journalId of state.selectedJournalIds) {
     const currentCount = delivery.items.filter((item) => item.journalId === journalId).length;
     const missing = Math.max(0, limit - currentCount);
     const previouslyDelivered = deliveredIdsFor(state, journalId);
     const candidates = state.articles
       .filter((article) => article.journalId === journalId && !previouslyDelivered.has(article.id))
-      // 换数据源后同一篇会换 id，按标题再挡一层（见 deliveredTitleKeys 的说明）
-      .filter((article) => !deliveredTitles.has(`${journalId}|${titleKeyOf(article)}`))
+      // 换数据源后同一篇会换 id，按 DOI / 标题再挡一层（见 deliveredIdentityKeys 的说明）
+      .filter((article) => !deliveredKeys.has(canonicalArticleKey(article)))
       .sort((a, b) => articleDateMillis(b) - articleDateMillis(a) || String(b.discoveredAt || '').localeCompare(String(a.discoveredAt || '')));
     const chosen = candidates.slice(0, missing);
     for (const article of chosen) {
@@ -487,7 +615,7 @@ export function deliveryArticles(stateInput, date = dayKey()) {
 export function recentArticles(stateInput, { journalIds = [], limit = 120 } = {}) {
   const state = createTopJournalState(stateInput);
   const ids = journalIds.length ? new Set(journalIds) : new Set(state.selectedJournalIds);
-  return state.articles.filter((article) => !ids.size || ids.has(article.journalId))
+  return dedupeArticleList(state.articles.filter((article) => !ids.size || ids.has(article.journalId)), deliveredArticleIds(state))
     .sort((a, b) => articleDateMillis(b) - articleDateMillis(a) || String(b.discoveredAt || '').localeCompare(String(a.discoveredAt || '')))
     .slice(0, Math.max(1, Math.min(500, Number(limit) || 120)));
 }

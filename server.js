@@ -64,6 +64,7 @@ import {
 } from './src/calendarIcs.js';
 import * as localGateway from './src/localGateway.js';
 import { ALL_JOURNALS, JOURNAL_SETS, JOURNAL_PRESETS, catalogFor, createTopJournalState, syncJournals, checkInAndCreateDelivery, deliveryArticles, recentArticles, historyArticles, deliveredArticleIds, setArticleFavorite, removeFavorites, removeHistoryArticles, calendarSummary, markArticleOpened } from './src/topJournals.js';
+import { discoverRssFeeds, normalizeFeedUrl } from './src/rssFeed.js';
 // v2.2.0 SI 征稿追踪：ABS 期刊每日抓取、easyScholar 等级、一键翻译、知识图谱推荐与领域热点
 import { registerSpecialIssueRoutes } from './src/specialIssueRoutes.js';
 // v2.8.0 方向分析：主题检索（OpenAlex）→ 多选文献 → 大模型找研究空白与研究方向
@@ -2902,6 +2903,7 @@ export function createApp({
       selectedJournalIds: normalized.selectedJournalIds,
       sync: normalized.sync,
       feedOverrides: normalized.feedOverrides,
+      rssFeeds: normalized.rssFeeds,
       sourcePrefs: normalized.sourcePrefs,
       preferences: normalized.preferences,
       favoriteArticleIds: Object.keys(normalized.favorites),
@@ -3078,20 +3080,71 @@ export function createApp({
     res.json(topJournalPayload(current));
   });
 
-  // 中文刊的当期目录地址：内置的能抓就抓，抓不到的由用户自己填（留空则恢复内置值）
-  // 按刊切换数据源：知网 RSS / 期刊官网。传空值表示回到默认（有知网代码就用知网）。
+  // 按刊切换数据源：英文刊 RSS ↔ Crossref，中文刊 RSS ↔ 知网 RSS ↔ 官网目录。
+  // 传空值表示回到该刊默认源（英文 Crossref，中文有知网代码就用知网）。
   app.put('/api/top-journals/journals/:id/source', (req, res) => {
     const current = createTopJournalState(store.getTopJournals());
     const journal = ALL_JOURNALS.find((item) => item.id === req.params.id);
     if (!journal) return res.status(404).json({ error: '期刊不存在' });
     if (journal.kind === 'conference') return res.status(400).json({ error: '会议固定抓官网论文集目录，不能切换数据源' });
-    if (!(journal.set === 'cnA' || (journal.set === 'ccf' && journal.language === 'zh'))) {
-      return res.status(400).json({ error: '只有中文期刊可以切换数据源（知网 RSS / 官网目录）' });
-    }
     const raw = String(req.body?.source ?? '').trim();
-    if (raw && raw !== 'cnki' && raw !== 'site') return res.status(400).json({ error: '数据源只能是 cnki 或 site' });
+    if (raw && !['cnki', 'site', 'rss'].includes(raw)) return res.status(400).json({ error: '数据源只能是 rss / cnki / site' });
+    const cnJournal = journal.set === 'cnA' || (journal.set === 'ccf' && journal.language === 'zh');
+    if (raw && raw !== 'rss' && !cnJournal) {
+      return res.status(400).json({ error: '这本英文刊只能在 RSS 订阅与 Crossref 之间切换' });
+    }
+    if (raw === 'rss' && !(current.rssFeeds[journal.id] || []).length) {
+      return res.status(400).json({ error: '请先在「RSS 订阅」里添加至少一个 feed 地址' });
+    }
     if (raw) current.sourcePrefs[journal.id] = raw;
     else delete current.sourcePrefs[journal.id];
+    store.saveTopJournals(current);
+    res.json(topJournalPayload(current));
+  });
+
+  // 自动发现期刊主页上的 RSS / Atom 链接（Wiley / Springer / SAGE 常见写法）
+  app.post('/api/top-journals/rss/discover', async (req, res) => {
+    const journal = ALL_JOURNALS.find((item) => item.id === String(req.body?.journalId || ''));
+    if (!journal) return res.status(404).json({ error: '期刊不存在' });
+    const raw = String(req.body?.url || '').trim() || String(journal.publisherUrl || '');
+    const url = normalizeFeedUrl(raw);
+    if (!url) return res.status(400).json({ error: '请输入以 http:// 或 https:// 开头的期刊主页地址' });
+    try {
+      const candidates = await discoverRssFeeds(url, { fetchImpl: modelFetch });
+      res.json({ journalId: journal.id, sourceUrl: url, candidates });
+    } catch (e) {
+      res.status(502).json({ error: `发现 RSS 源失败：${e.message}` });
+    }
+  });
+
+  // 保存某本刊的 RSS 订阅：可以一次订阅「最新一期 + 预发文章 + 开放获取」等多个源
+  app.put('/api/top-journals/journals/:id/rss', (req, res) => {
+    const current = createTopJournalState(store.getTopJournals());
+    const journal = ALL_JOURNALS.find((item) => item.id === req.params.id);
+    if (!journal) return res.status(404).json({ error: '期刊不存在' });
+    if (journal.kind === 'conference') return res.status(400).json({ error: '会议暂不支持 RSS 订阅，仍按官网论文集目录更新' });
+    const list = Array.isArray(req.body?.feeds) ? req.body.feeds : [];
+    const feeds = list.map((feed) => ({
+      url: normalizeFeedUrl(feed?.url),
+      label: String(feed?.label || '').slice(0, 80),
+      enabled: feed?.enabled !== false,
+    })).filter((feed) => feed.url).slice(0, 6);
+    if (list.length && !feeds.length) return res.status(400).json({ error: 'RSS 地址需要以 http:// 或 https:// 开头' });
+    if (feeds.length) current.rssFeeds[journal.id] = feeds;
+    else delete current.rssFeeds[journal.id];
+    store.saveTopJournals(current);
+    res.json(topJournalPayload(current));
+  });
+
+  // 自动更新开关：每 6 小时后台刷新一次已订阅期刊（仅在真正启动服务时启用）
+  app.put('/api/top-journals/preferences', (req, res) => {
+    const current = createTopJournalState(store.getTopJournals());
+    const body = req.body || {};
+    if ('autoSync' in body) current.preferences.autoSync = Boolean(body.autoSync);
+    if ('autoSyncHours' in body) {
+      const hours = Number(body.autoSyncHours);
+      current.preferences.autoSyncHours = Number.isFinite(hours) ? Math.max(1, Math.min(24, Math.round(hours))) : 6;
+    }
     store.saveTopJournals(current);
     res.json(topJournalPayload(current));
   });
@@ -3145,6 +3198,38 @@ export function createApp({
       res.status(400).json({ error: e.message || '签到失败' });
     }
   });
+
+  // 后台自动同步：只在真正启动桌面 / CLI 服务时由 startTopJournalScheduler 驱动。
+  // 单测走 createApp() 不会偷偷出网；用户可以在「RSS 订阅」里关掉。
+  let topJournalAutoSyncBusy = false;
+  async function autoSyncTopJournals({ force = false } = {}) {
+    if (topJournalAutoSyncBusy) return null;
+    const current = createTopJournalState(store.getTopJournals());
+    if (current.preferences.autoSync === false || !current.selectedJournalIds.length) return null;
+    const hours = Math.max(1, Math.min(24, Number(current.preferences.autoSyncHours) || 6));
+    const last = Date.parse(current.preferences.lastAutoSyncAt || '');
+    if (!force && Number.isFinite(last) && Date.now() - last < hours * 3600 * 1000) return null;
+    topJournalAutoSyncBusy = true;
+    try {
+      const result = await syncJournals(current, current.selectedJournalIds);
+      result.state.preferences.lastAutoSyncAt = new Date().toISOString();
+      store.saveTopJournals(result.state);
+      return result;
+    } catch (error) {
+      console.error('[顶刊] 后台自动同步失败（忽略）：', error.message);
+      return null;
+    } finally {
+      topJournalAutoSyncBusy = false;
+    }
+  }
+
+  function startTopJournalScheduler({ intervalMs = 10 * 60 * 1000 } = {}) {
+    const tick = () => { autoSyncTopJournals().catch(() => {}); };
+    setTimeout(tick, 12000).unref?.();
+    const timer = setInterval(tick, intervalMs);
+    timer.unref?.();
+    return () => clearInterval(timer);
+  }
 
   app.post('/api/top-journals/articles/:id/opened', (req, res) => {
     const date = String(req.body?.date || '') || undefined;
@@ -5878,7 +5963,7 @@ export function createApp({
     next();
   });
 
-  return { app, getUploadDir: () => currentUploadDir, pdfTranslate: pdfTranslateService, specialIssues: specialIssueService, startCalendarScheduler };
+  return { app, getUploadDir: () => currentUploadDir, pdfTranslate: pdfTranslateService, specialIssues: specialIssueService, startCalendarScheduler, startTopJournalScheduler, autoSyncTopJournals };
 }
 
 // ---------- 启动 ----------
@@ -5893,7 +5978,7 @@ export async function startServer(options = {}) {
     startGateway = false,
   } = options;
   if (dataDir) store.configure({ dataDir });
-  const { app, specialIssues, startCalendarScheduler } = createApp({
+  const { app, specialIssues, startCalendarScheduler, startTopJournalScheduler } = createApp({
     uploadDir, defaultDataDir, defaultUploadDir, onDataDirChange, openPath, openWith, revealFile,
     installDir, saveTextFile, exportPdf, updateService,
   });
@@ -5934,12 +6019,16 @@ export async function startServer(options = {}) {
       // 订阅日历：每 10 分钟检查一次是否有订阅到期（订阅自己的刷新间隔见 preferences）
       let stopCalendarScheduler = () => {};
       try { stopCalendarScheduler = startCalendarScheduler?.() || stopCalendarScheduler; } catch (e) { console.error('[日历] 订阅定时任务启动失败（忽略）：', e.message); }
+      // 顶刊追踪：后台按 6 小时刷新已订阅期刊；RSS / Crossref 的新文章无需等用户点同步
+      let stopTopJournalScheduler = () => {};
+      try { stopTopJournalScheduler = startTopJournalScheduler?.() || stopTopJournalScheduler; } catch (e) { console.error('[顶刊] 自动同步定时任务启动失败（忽略）：', e.message); }
       resolve({
         server, port: server.address().port, app,
         gateway: startGateway ? localGatewayServer : null,
         stopGateway: () => localGatewayServer.stop().catch(() => {}),
         stopSpecialIssueScheduler: () => specialIssues?.scheduler?.stop?.(),
         stopCalendarScheduler: () => stopCalendarScheduler(),
+        stopTopJournalScheduler: () => stopTopJournalScheduler(),
       });
     });
   });

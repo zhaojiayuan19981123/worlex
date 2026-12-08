@@ -126,13 +126,17 @@
   }
   // 工作台状态（首页 / 项目 / 任务 / 论文 / 研究记录 / AI 助手）
   // 顶刊追踪（UTD 24 + 中国 NSFC A 类 22 种）：本地缓存来自 /api/top-journals；投递记录由后端保证同一文章不重复。
-  let topJournalData = { catalog: [], sets: [], presets: {}, selectedJournalIds: [], sync: {}, summary: {}, articles: [], favoriteArticleIds: [] };
+  let topJournalData = { catalog: [], sets: [], presets: {}, selectedJournalIds: [], sync: {}, summary: {}, articles: [], favoriteArticleIds: [], rssFeeds: {}, sourcePrefs: {}, preferences: {} };
   let topJournalDelivery = null;
   let topJournalLibrary = [];
   let topJournalFavorites = [];
   const topJournalSelection = new Set();
   let topJournalTab = 'today';
   let topJournalLoaded = false;
+  // 「RSS 订阅」面板临时状态：按刊发现到的候选 feed / 当前正在操作的刊
+  let tjRssJournalId = '';
+  let tjRssCandidates = [];
+  let tjRssBusy = false;
   // 「中国期刊目录页」折叠面板的开合状态：保存地址后要重绘，重绘时不能把它关上
   let tjFeedOpen = false;
   let view = 'home';
@@ -12725,10 +12729,13 @@
       return /^https?:$/.test(url.protocol) ? url.href : '';
     } catch (_) { return ''; }
   }
-  function tjDate(value) {
+  function tjDate(value, precision = '') {
     if (!value) return '日期待补充';
     const date = new Date(`${value}T12:00:00`);
-    return Number.isNaN(date.getTime()) ? esc(value) : `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+    if (Number.isNaN(date.getTime())) return esc(value);
+    // 源只给了年份（如 JMLR）就别假装是 1 月 1 日
+    if (precision === 'year') return `${date.getFullYear()} 年`;
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
   }
   function tjFavoriteIds() { return new Set(topJournalData.favoriteArticleIds || []); }
   function tjArticleCard(article, { delivered = false, selectable = false } = {}) {
@@ -12747,7 +12754,7 @@
     // 会议论文：没有卷期（PMLR 卷号写进 volume），日期是「办会月份 1 号」，字段口径与期刊不同
     const isConf = journal?.kind === 'conference' || article.articleType === 'conference-paper';
     const journalCell = `<div><dt>${isConf ? '会议' : '期刊'}</dt><dd>${esc(article.journal || journal?.title || '')}${sourceLine ? ` · ${sourceLine}` : ''}</dd></div>`;
-    const dateCell = `<div><dt>发表日期</dt><dd>${tjDate(article.publishedAt)}</dd></div>`;
+    const dateCell = `<div><dt>发表日期</dt><dd>${tjDate(article.publishedAt, article.datePrecision)}</dd></div>`;
     const metaCells = titleOnly
       ? [journalCell, dateCell]
       : isConf
@@ -12773,7 +12780,7 @@
           `<div><dt>DOI</dt><dd>${article.doi ? `<a href="https://doi.org/${encodeURIComponent(article.doi)}" target="_blank" rel="noopener noreferrer">${esc(article.doi)}</a>` : '暂缺'}</dd></div>`,
         ];
     return `<article class="tj-article-card${selectable ? ' selectable' : ''}" data-tj-card="${esc(article.id)}">
-      <div class="tj-article-top">${selectable ? `<label class="tj-select-label"><input type="checkbox" data-tj-select="${esc(article.id)}" ${topJournalSelection.has(article.id) ? 'checked' : ''}><span>选择</span></label>` : ''}<span class="tj-journal-pill">${esc(journal?.shortTitle || article.journal || '期刊')}</span><span class="tj-pub-date">${tjDate(article.publishedAt)}</span></div>
+      <div class="tj-article-top">${selectable ? `<label class="tj-select-label"><input type="checkbox" data-tj-select="${esc(article.id)}" ${topJournalSelection.has(article.id) ? 'checked' : ''}><span>选择</span></label>` : ''}<span class="tj-journal-pill">${esc(journal?.shortTitle || article.journal || '期刊')}</span><span class="tj-pub-date">${tjDate(article.publishedAt, article.datePrecision)}</span></div>
       <h3>${esc(article.title || '未命名文章')}</h3>
       ${translated.title ? `<div class="tj-title-translation">${esc(translated.title)}</div>` : ''}
       <dl class="tj-meta-grid">${metaCells.join('')}</dl>
@@ -12802,13 +12809,169 @@
       <div class="tj-stat"><span>已订阅期刊 / 会议</span><b>${selected}<small> / ${(topJournalData.catalog||[]).length || 24}</small></b></div>
       <div class="tj-stat"><span>今日状态</span><b>${summary.todayCheckedIn ? `已领取 ${todayCount || ''}` : '待签到'}</b></div>
       <div class="tj-stat"><span>连续签到</span><b>${Number(summary.streak || 0)}<small> 天</small></b></div>
-      <div class="tj-stat"><span>历史记录</span><b>${Number(summary.libraryCount || 0)}<small> 篇</small></b></div>`;
+      <div class="tj-stat"><span>历史记录</span><b>${Number(summary.libraryCount || 0)}<small> 篇</small></b></div>
+      <div class="tj-stat"><span>RSS 订阅</span><b>${Object.values(topJournalData.rssFeeds || {}).reduce((sum, list) => sum + (Array.isArray(list) ? list.length : 0), 0)}<small> 个源</small></b></div>`;
     const badge = $('navTopJournalBadge');
     if (badge) {
       const show = selected > 0 && !summary.todayCheckedIn;
       badge.classList.toggle('hidden', !show);
       badge.textContent = show ? '待' : '';
     }
+  }
+  function tjRssTime(value) {
+    if (!value) return '从未';
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  }
+  function renderTopJournalRss() {
+    const catalog = topJournalData.catalog || [];
+    const selected = catalog.filter((journal) => (topJournalData.selectedJournalIds || []).includes(journal.id));
+    const pool = selected.length ? selected : catalog;
+    const journalId = pool.some((journal) => journal.id === tjRssJournalId) ? tjRssJournalId : (pool[0]?.id || '');
+    tjRssJournalId = journalId;
+    const journal = tjJournal(journalId);
+    if (!journal || journal.kind === 'conference') {
+      return tjEmpty('RSS', '先选择一本期刊', '会议仍按官网论文集目录更新；英文刊与中文刊都可以订阅 RSS / Atom。');
+    }
+    const feeds = topJournalData.rssFeeds?.[journalId] || [];
+    const syncInfo = topJournalData.sync?.[journalId] || {};
+    const sourcePref = topJournalData.sourcePrefs?.[journalId] || '';
+    const prefs = topJournalData.preferences || {};
+    const candidates = tjRssCandidates.filter((candidate) => !feeds.some((feed) => feed.url === candidate.url));
+    const rssActive = sourcePref === 'rss' || journal.sourceId === 'rss';
+    const options = pool.map((item) => `<option value="${esc(item.id)}"${item.id === journalId ? ' selected' : ''}>${esc(item.shortTitle || item.title)}</option>`).join('');
+    return `<div class="tj-rss-layout">
+      <div class="tj-rss-main">
+        <div class="tj-rss-card tj-rss-intro">
+          <div class="tj-rss-head">
+            <div><h3>${esc(journal.title)}</h3><p>${esc(journal.titleEn || '')}</p></div>
+            <div class="tj-rss-status">
+              <span class="tj-rss-chip${rssActive ? ' is-on' : ''}">${rssActive ? 'RSS 优先' : '默认数据源'}</span>
+              <span class="tj-rss-chip${syncInfo.lastSuccessAt ? ' is-on' : ''}">上次同步 ${tjRssTime(syncInfo.lastSuccessAt)}</span>
+              <span class="tj-rss-chip">${syncInfo.count || 0} 篇</span>
+            </div>
+          </div>
+          ${syncInfo.warning ? `<p class="tj-rss-warn">${esc(syncInfo.warning)}</p>` : ''}
+        </div>
+
+        <div class="tj-rss-card">
+          <div class="tj-rss-section-head"><div><h4>自动发现 RSS 源</h4><p>从期刊主页读取 <code>rel="alternate"</code> 链接；截图里的 Latest Issue / Advance Articles / Open Access / Editor's Choice 都能识别。</p></div></div>
+          <div class="tj-rss-find-row">
+            <select data-tj-rss-journal title="选择期刊">${options}</select>
+            <input type="url" spellcheck="false" data-tj-rss-url value="${esc(journal.publisherUrl || '')}" placeholder="https://… 期刊主页">
+            <button class="tb-btn accent" data-tj-rss-discover ${tjRssBusy ? 'disabled' : ''}>${tjRssBusy ? '发现中…' : '发现 RSS 源'}</button>
+          </div>
+          ${candidates.length ? `<div class="tj-rss-candidates">${candidates.map((item) => `<label class="tj-rss-candidate"><input type="checkbox" data-tj-rss-candidate="${esc(item.url)}" checked><span><b>${esc(item.label)}</b><small>${esc(item.url)}</small></span></label>`).join('')}</div>
+          <div class="tj-rss-actions"><button class="tb-btn accent" data-tj-rss-add-selected>订阅所选（${candidates.length}）</button><button class="tb-btn" data-tj-rss-clear-candidates>清空候选</button></div>` : ''}
+          <div class="tj-rss-manual">
+            <input type="url" spellcheck="false" data-tj-rss-manual-url placeholder="或手动粘贴 feed 地址：https://…/rss.xml">
+            <input data-tj-rss-manual-label placeholder="名称，如 Advance Articles">
+            <button class="tb-btn" data-tj-rss-add-manual>添加</button>
+          </div>
+        </div>
+
+        <div class="tj-rss-card">
+          <div class="tj-rss-section-head"><div><h4>已订阅的源</h4><p>同一篇文章在多个源里出现只会保留一条；最多 6 个源。</p></div><span class="tj-rss-count">${feeds.length} / 6</span></div>
+          ${feeds.length ? `<div class="tj-rss-feeds">${feeds.map((feed, index) => `<div class="tj-rss-feed"><div><b>${esc(feed.label || 'RSS 订阅')}</b><a href="${esc(feed.url)}" target="_blank" rel="noopener noreferrer">${esc(feed.url)}</a></div><button class="tb-btn" data-tj-rss-remove="${index}">移除</button></div>`).join('')}</div>` : '<p class="tj-rss-empty">还没有订阅。发现后勾选，或直接粘贴 feed 地址。</p>'}
+          <div class="tj-rss-actions">
+            <label class="tj-rss-source-label">取数顺序
+              <select data-tj-rss-source><option value=""${!rssActive ? ' selected' : ''}>默认（Crossref / 知网优先）</option><option value="rss"${rssActive ? ' selected' : ''}>RSS 优先，失败再回退</option></select>
+            </label>
+            <button class="tb-btn" data-tj-rss-sync>只同步这本</button>
+          </div>
+        </div>
+      </div>
+
+      <aside class="tj-rss-side">
+        <div class="tj-rss-card">
+          <h4>后台更新</h4>
+          <label class="tj-rss-switch"><input type="checkbox" data-tj-rss-autosync ${prefs.autoSync !== false ? 'checked' : ''}><span>自动同步已订阅期刊</span></label>
+          <label class="tj-rss-source-label">间隔
+            <select data-tj-rss-hours>${[3, 6, 12, 24].map((hours) => `<option value="${hours}"${Number(prefs.autoSyncHours || 6) === hours ? ' selected' : ''}>每 ${hours} 小时</option>`).join('')}</select>
+          </label>
+          <p class="tj-rss-hint">上次后台检查：${tjRssTime(prefs.lastAutoSyncAt)}</p>
+        </div>
+        <div class="tj-rss-card">
+          <h4>为什么不会重复</h4>
+          <p>同步时按 DOI 优先、其次「期刊 + 规范标题」合并 Crossref 与 RSS 的同一篇；签到投递再用同一口径挡一次。换源、多源订阅都不会把同一篇推两遍。</p>
+          <p>新文章按发表日期排序，RSS 官网上已挂出但 Crossref 尚未登记的 Advance Articles 也能第一时间进来。</p>
+        </div>
+      </aside>
+    </div>`;
+  }
+  async function tjRssSaveFeeds(journalId, feeds) {
+    try {
+      const result = await api(`/api/top-journals/journals/${encodeURIComponent(journalId)}/rss`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ feeds }),
+      });
+      topJournalData = { ...topJournalData, ...result };
+      toast(feeds.length ? `已保存 ${feeds.length} 个 RSS 源，下次同步生效` : '已清空该刊 RSS 订阅', 'success');
+      await renderTopJournals();
+    } catch (error) { toast(error.message, 'error'); }
+  }
+  async function tjRssDiscover() {
+    if (tjRssBusy) return;
+    const journalId = document.querySelector('[data-tj-rss-journal]')?.value || tjRssJournalId;
+    const url = String(document.querySelector('[data-tj-rss-url]')?.value || '').trim();
+    tjRssBusy = true;
+    const button = document.querySelector('[data-tj-rss-discover]');
+    if (button) { button.disabled = true; button.textContent = '发现中…'; }
+    try {
+      const result = await api('/api/top-journals/rss/discover', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ journalId, url }),
+      });
+      tjRssJournalId = journalId;
+      tjRssCandidates = result.candidates || [];
+      toast(tjRssCandidates.length ? `发现 ${tjRssCandidates.length} 个 RSS 源` : '没有发现 RSS 源', tjRssCandidates.length ? 'success' : 'info');
+    } catch (error) { toast(error.message, 'error'); }
+    finally {
+      tjRssBusy = false;
+      await renderTopJournals();
+    }
+  }
+  async function tjRssAddFeeds(rows) {
+    const journalId = document.querySelector('[data-tj-rss-journal]')?.value || tjRssJournalId;
+    const feeds = [...(topJournalData.rssFeeds?.[journalId] || [])];
+    for (const row of rows) {
+      if (!row?.url || feeds.length >= 6) break;
+      if (feeds.some((feed) => feed.url === row.url)) continue;
+      feeds.push({ url: row.url, label: String(row.label || '').slice(0, 80), enabled: true });
+    }
+    await tjRssSaveFeeds(journalId, feeds);
+  }
+  async function tjRssSaveSource(source) {
+    const journalId = document.querySelector('[data-tj-rss-journal]')?.value || tjRssJournalId;
+    try {
+      const result = await api(`/api/top-journals/journals/${encodeURIComponent(journalId)}/source`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source }),
+      });
+      topJournalData = { ...topJournalData, ...result };
+      toast(source === 'rss' ? '已设为 RSS 优先，下次同步生效' : '已恢复默认数据源', 'success');
+      await renderTopJournals();
+    } catch (error) { toast(error.message, 'error'); }
+  }
+  async function tjRssSyncJournal() {
+    const journalId = document.querySelector('[data-tj-rss-journal]')?.value || tjRssJournalId;
+    try {
+      const result = await api('/api/top-journals/sync', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ journalIds: [journalId] }),
+      });
+      topJournalData = { ...topJournalData, ...result };
+      toast(`已同步 ${result.synced?.reduce((sum, item) => sum + item.count, 0) || 0} 篇`, result.failed?.length ? 'error' : 'success');
+      await renderTopJournals();
+    } catch (error) { toast(error.message, 'error'); }
+  }
+  async function tjRssSavePreferences() {
+    const autoSync = document.querySelector('[data-tj-rss-autosync]')?.checked !== false;
+    const hours = Number(document.querySelector('[data-tj-rss-hours]')?.value || 6);
+    try {
+      const result = await api('/api/top-journals/preferences', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ autoSync, autoSyncHours: hours }),
+      });
+      topJournalData = { ...topJournalData, ...result };
+      toast('已更新自动更新设置', 'success');
+      await renderTopJournals();
+    } catch (error) { toast(error.message, 'error'); }
   }
   async function loadTopJournals({ refresh = false } = {}) {
     if (topJournalLoaded && !refresh) return topJournalData;
@@ -12923,6 +13086,10 @@
     const sync = topJournalData.sync?.[journal.id] || {};
     const error = sync.error || '';
     const badges = [tjCcfBadge(journal), tjKindBadge(journal)];
+    const rssCount = (topJournalData.rssFeeds?.[journal.id] || []).length;
+    if (rssCount && journal.kind !== 'conference') {
+      badges.push(`<em class="tj-src is-on" title="已订阅 ${rssCount} 个 RSS 源，可在「RSS 订阅」里管理">RSS × ${rssCount}</em>`);
+    }
     if (journal.kind === 'conference') {
       const edition = sync.edition ? ` ${sync.edition}` : '';
       badges.push(error
@@ -13011,6 +13178,7 @@
     const content = $('topJournalContent');
     if (topJournalTab === 'today') content.innerHTML = renderTopJournalToday();
     else if (topJournalTab === 'latest') content.innerHTML = renderTopJournalLatest();
+    else if (topJournalTab === 'rss') content.innerHTML = renderTopJournalRss();
     else if (topJournalTab === 'favorites') { await loadTopJournalFavorites(); content.innerHTML = renderTopJournalFavorites(); }
     else if (topJournalTab === 'library') { await loadTopJournalLibrary(); content.innerHTML = renderTopJournalLibrary(); }
     else if (topJournalTab === 'calendar') content.innerHTML = renderTopJournalCalendar();
@@ -13326,6 +13494,27 @@
     });
     $('topJournalContent').addEventListener('click', async (event) => {
       const checkin = event.target.closest('[data-tj-checkin]'); if (checkin) return topJournalCheckin();
+      if (event.target.closest('[data-tj-rss-discover]')) return tjRssDiscover();
+      if (event.target.closest('[data-tj-rss-add-selected]')) {
+        const urls = [...$('topJournalContent').querySelectorAll('[data-tj-rss-candidate]:checked')].map((input) => input.dataset.tjRssCandidate);
+        const rows = urls.map((url) => tjRssCandidates.find((candidate) => candidate.url === url)).filter(Boolean);
+        return tjRssAddFeeds(rows);
+      }
+      if (event.target.closest('[data-tj-rss-clear-candidates]')) { tjRssCandidates = []; return renderTopJournals(); }
+      if (event.target.closest('[data-tj-rss-add-manual]')) {
+        const url = String(document.querySelector('[data-tj-rss-manual-url]')?.value || '').trim();
+        const label = String(document.querySelector('[data-tj-rss-manual-label]')?.value || '').trim() || 'RSS 订阅';
+        if (!url) { toast('请先粘贴 RSS 地址', 'error'); return; }
+        return tjRssAddFeeds([{ url, label }]);
+      }
+      const rssRemove = event.target.closest('[data-tj-rss-remove]');
+      if (rssRemove) {
+        const journalId = document.querySelector('[data-tj-rss-journal]')?.value || tjRssJournalId;
+        const feeds = [...(topJournalData.rssFeeds?.[journalId] || [])];
+        feeds.splice(Number(rssRemove.dataset.tjRssRemove), 1);
+        return tjRssSaveFeeds(journalId, feeds);
+      }
+      if (event.target.closest('[data-tj-rss-sync]')) return tjRssSyncJournal();
       const translateButton = event.target.closest('[data-tj-translate]'); if (translateButton) return translateTopJournalArticle(translateButton.dataset.tjTranslate);
       const favorite = event.target.closest('[data-tj-favorite]'); if (favorite) return topJournalFavorite(favorite.dataset.tjFavorite, favorite.dataset.tjFavoriteValue === 'true');
       // DOI：单个复制 / 列表复制 / 导出文件
@@ -13353,6 +13542,11 @@
       }
     });
     $('topJournalContent').addEventListener('change', (event) => {
+      const rssJournal = event.target.closest('[data-tj-rss-journal]');
+      if (rssJournal) { tjRssJournalId = rssJournal.value; tjRssCandidates = []; return renderTopJournals(); }
+      const rssSource = event.target.closest('[data-tj-rss-source]');
+      if (rssSource) return tjRssSaveSource(rssSource.value);
+      if (event.target.matches('[data-tj-rss-autosync], [data-tj-rss-hours]')) return tjRssSavePreferences();
       const sourceSelect = event.target.closest('[data-tj-source]');
       if (sourceSelect) return tjSaveSource(sourceSelect.dataset.tjSource, sourceSelect.value);
       const select = event.target.closest('[data-tj-select]');

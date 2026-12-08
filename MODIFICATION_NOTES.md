@@ -1,3 +1,66 @@
+## v3.5.0：顶刊追踪改走 RSS / Atom 订阅，多源并行 + 跨源判重 + 自动同步（2026-12-08）
+
+### 需求
+
+「顶刊追踪这里，重新设计一下，确保能获取的是最新的不重复的期刊，现在有的期刊已经有新的内容了，但是没有更新」
+—— 官网已经挂出最新一期 / Advance Articles，应用里却还是上一批；换个刊再看，列表里又有重复条目。可以考虑 RSS 订阅。
+
+### 一、根因：Crossref 滞后，而应用只认 Crossref
+
+`syncJournals` 的取数路径是「Crossref（按 ISSN / 期刊名）→ 失败再回退」。Crossref 对刚上线的文章往往滞后数天到数周，
+Wiley / Springer 的 Advance Articles 更是只在官网挂着；JMLR 这类不给 DOI 注册的刊，Crossref 里 `total-results = 0`。
+所以「官网有新内容、应用没更新」不是缓存问题，是取数口径问题。
+
+### 二、`src/rssFeed.js`：从「只服务 JMLR」扩成通用 RSS / Atom 层
+
+- `parseFeedCandidates(html, baseUrl)`：从期刊主页里找 `<link rel="alternate" type="application/rss+xml">` 和
+  `<a href=".../rss.xml">RSS</a>` 两类写法，最多 12 个候选；`inferFeedLabel()` 把标题归成
+  「最新一期 / 预发文章（Advance Articles）/ 开放获取 / 编辑精选 / Atom 订阅」。
+- `discoverRssFeeds(pageUrl)`：抓主页（上限 4 MB，浏览器 UA）→ 解析候选 → 返回去重后的地址与标签。
+- `fetchRssArticles`：最多 6 个 feed 并行抓取（`MAX_FEEDS_PER_JOURNAL`），feed 之间按规范化标题去重；
+  单个 feed 失败不影响其余的，失败原因汇总进 `warnings`。
+- `rssDateInfo()`：`<pubDate>` 可能是纯年份、RFC 日期或 ISO 日期。只有年份时返回 `precision: 'year'`
+  —— 日期仍写 `YYYY-01-01` 以便排序，但界面只显示年份，否则 JMLR 一整年的文章都像同一天上线。
+  `rssDateToDay()` 保留为兼容包装。
+- 作者解析补 Atom：`<author><name>…</name></author>`。
+
+### 三、`src/topJournals.js`：订阅存储、判重口径、同步记录
+
+- `createTopJournalState`：新增 `rssFeeds`（`{ journalId: [{url,label,enabled}] }`，每刊最多 6 条）
+  与 `preferences.autoSync / autoSyncHours / lastAutoSyncAt`；`sourcePrefs` 允许 `'rss'`。
+- `canonicalArticleKey()`：统一判重键 —— **DOI 优先**（`normalizeDoi` 去掉 `https://doi.org/` 与 `doi:` 前缀），
+  否则 `期刊 + 规范化标题`。Crossref 的 `doi:…` 与 RSS 的 `rss:<hash>` 因此能在同一张表里合并。
+- `dedupeArticleList(list, protectedIds)`：载入旧数据时按上面的键合并；**投递历史与收藏里出现过的 id 受保护**，
+  不会因为升级被合并掉而变成打不开的文章。
+- `catalogFor()`：用户选了 `rss` 且确实订阅了地址时 `sourceId = 'rss'`；非中文刊虽不能切「知网 / 官网目录」，
+  但只要有自订阅 feed 就以订阅为准 —— 否则 JMLR 这类本来就靠 RSS 的刊会一直只读内置地址。
+- `mergeArticles` 保留 `datePrecision` 与 `publishedAt`（原来合并时会被丢掉，年份精度就失效了）。
+- `syncJournals` 每刊写 `sync[id] = { sourceId, source, sourceUrl, feedLabels, count, warning, error }`：
+  RSS 挂了回退 Crossref 时把原因写进 `warning`，界面直接显示，不再静默。
+- `startTopJournalScheduler()`：默认每 6 小时自动同步一次，可在界面关掉或改间隔。
+
+### 四、`server.js` / `public/*`
+
+- 新增 `POST /api/top-journals/rss/discover`（发现候选 feed）、
+  `PUT /api/top-journals/journals/:id/rss`（保存订阅，`[]` 表示清空）；`/source` 接受 `'rss'`。
+  `createApp` 返回 `startTopJournalScheduler` 并在启动时接线。
+- `public/app.js` 新增 `topJournalTab === 'rss'` 页：按刊列出已订阅 feed（可禁用 / 移除）、主页地址 + 手动地址输入、
+  「自动发现」候选勾选、数据源切换、单刊立即同步；顶部是自动同步开关与间隔。
+- `tjDate(value, precision)` 支持年份精度；同步卡片的 `warning` 直接展示回退原因。
+- `public/index.html` 加 `data-top-journal-tab="rss"`，`public/style.css` 补 `.tj-rss-*` 卡片样式与 720px 响应式。
+
+### 五、修掉的两个坑
+
+- `$()` 在本项目里只封装 `document.getElementById`，**不支持属性选择器**。
+  `$('[data-tj-rss-autosync]')` 恒为 `null`，导致「关闭自动同步」每次都被存成开启 —— 改用 `document.querySelector`。
+- `catalogFor` 早期版本对 `provider === 'rss'` 的刊忽略用户自订阅 feed，订阅了也不生效 —— 已按上面的优先级修正。
+
+### 六、验证
+
+- 全量 `node --test` 通过（1108 / 1108），新增 `test/top-journals-rss.test.mjs` 9 条
+  （订阅存取、判重键、跨源合并、回退 warning、调度间隔、年份精度、限流上限），`test/rss-feed.test.mjs` 同步更新。
+- 真实浏览器核验：订阅页渲染、自动发现候选、勾选保存、单刊同步、自动同步开关保存后的实际状态、年份显示。
+
 ## v3.4.0：方向分析检索重做、实证类新增「理论」、英文词云与主题图谱（2026-12-08）
 
 ### 需求
