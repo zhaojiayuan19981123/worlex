@@ -1,3 +1,127 @@
+## v3.6.0：AI 助手改用 Agent RAG —— 块级混合检索、多步检索、业务系统连接器（2026-12-08）
+
+### 需求
+
+「给软件配置 agent rag 技术，使对话功能回答更智能，基于本地的知识库回答，然后还需要接入业务系统，使其检索的又快又准」
+
+确认过的三个选择：接入方式先做**通用连接器框架**（任何 REST 检索接口都能配）；向量**复用已配置的模型**的 `/embeddings`；
+这一轮**本地 RAG + 连接器框架一起做**。
+
+### 一、为什么旧检索「不够智能」
+
+`/api/chat` 原来是：问题原文 → `knowledgeBase.searchEntries` 一次 BM25 → 前 8 篇 → 拼进提示词。三个硬伤：
+
+1. **粒度错**：`buildEntry` 把整篇全文截断到 20000 字当一个条目，40 页的论文后半篇（实验、结论）
+   根本没进索引；命中之后也只能给一句摘要，模型不知道「命中在第几节」。
+2. **只认词面**：查询「数字鸿沟对农户收入的影响」召回不到写「digital divide」的英文文献，
+   也召回不到业务系统里叫「信息化水平」的记录。同义词、英文对照、上位概念全部丢失。
+3. **单发**：一次检索定生死，没有「证据不够再找一次」的机会。
+
+### 二、`src/ragChunks.js`：分块（检索的新单位）
+
+- `splitSections()` 按 Markdown 标题切节（解析产出的全文本来就是 Markdown，标题是天然语义边界），
+  没有标题整篇算一节；`splitParagraphs()` 先按空行，超长段落再按句末标点切。
+- `packParagraphs()` 装块：`maxChars` 900、超长硬切保留 `overlapChars` 120 重叠（跨块句子两边都能召回）；
+  尾块小于 `minChars` 220 就并进上一块，避免「参考文献」三个字单独成块。
+- 每篇额外产出一个 `kind: 'meta'` 的题录块（题名 / 译名 / 作者 / 出处 / 关键词 / 摘要 / 结论），
+  摘要类问题命中它最省预算。
+- `fingerprint()`（FNV-1a）只跟文本有关：文本没变 → 指纹不变 → 不重算向量，这是增量索引的键。
+- `maxChunksPerDoc` 默认 80：超长书稿不必整本索引。
+
+### 三、`src/ragSearch.js`：混合检索与证据块
+
+- `bm25Search()` 块级 BM25（k1=1.2 / b=0.72），标题命中 ×3、章节标题 ×2；没有命中词就返回空，
+  不硬塞结果。
+- `vectorSearch()` + `cosineSimilarity()`：只对算过向量的块生效，维度不一致返回 0 而不是抛错。
+- `rrfFuse()`：Reciprocal Rank Fusion（k=60）。**只看排名不看原始分数** —— BM25 的 0.8 与余弦的 0.62
+  本来不可比，融合成同一排序才稳定；两路都命中的块自然排在只被一路命中的前面。
+- `groupByDocument()`：同一篇只留最相关的 `maxPerDoc` 块，**相邻块（seq 差 1 且同节）合并成一段**，
+  避免把一句话从中间切开交给模型。
+- `buildEvidenceBlock()`：编号 + 来源 + 位置 + 摘录 + 链接，末行统一交代「引用写 [编号]、证据不足要说明」。
+- `citationsFromHits()`：按「文献 + 章节」去重，编号与证据块完全一致。
+
+### 四、`src/embeddings.js`：复用已配置模型的向量接口
+
+- `buildEmbeddingUrl()`：`https://x.com` → `/v1/embeddings`；已带 `/v1` 直接接；已带 `/embeddings` 不重复；
+  `/chat/completions`、`/responses` 会换掉末段。
+- `parseEmbeddingResponse()` 兼容三种中转写法（`data[].embedding` / `data` 直接是数组 / `embeddings`），
+  **数量对不上或维度不一致整体判失败** —— 宁可这一轮不加向量，也绝不能返回错位向量。
+- `vectorCacheKey()` = `块id|文本指纹|模型`：任一变化都换键。只按块 id 缓存的话，重新解析过的文献会继续
+  用旧向量，检索结果悄悄变错。
+- `normalizeVector()` 归一化后余弦退化为点积；`pruneVectorCache()` 按上限淘汰最旧的。
+- `describeEmbeddingFailure()` 把 404 说成「这家没有 /embeddings 接口」，而不是干巴巴一个状态码。
+
+### 五、`src/connectors.js`：通用业务系统连接器
+
+配置驱动，不做一家一个适配器。稳定不变的只有三件事：怎么发请求、结果在返回 JSON 的哪个位置、
+哪个字段是标题 / 摘要 / 链接。
+
+- `renderTemplate()`：`{{query}}` 做 URL 编码、`{{queryRaw}}` 只做 JSON 转义、`{{limit}}` / `{{nowYear}}`；
+  查询词撑不坏 URL 与 JSON 结构（注入面）。
+- `buildConnectorRequest()`：path 支持相对/完整 URL；四种鉴权（bearer / 自定义头 / basic / URL 参数）；
+  POST 请求体模板渲染后**先校验是不是合法 JSON**，不合法就换最简兜底体。
+- 安全：只允许 http(s)；`isPrivateHost()` 默认拦掉 localhost / 127 / 10 / 192.168 / 172.16-31 / 169.254，
+  勾选「允许内网」才放行（校内系统常在内网，桌面应用必须能连，但不能默认变成任意地址代理）；
+  超时 1~60s、条数 1~50、返回体 2MB 上限。
+- `pickResultList()` 自动探测 `data.items` / `results` / `data` / 数组本身；`parseConnectorResult()`
+  按映射取字段，缺字段时用 `summary` / `description` / `content` 兜底 —— 省掉用户一半映射工作。
+- `maskConnector()` / `mergeSecrets()`：**对外一律 `••••••`**，前端把占位符原样提交回来时换回真 Key。
+
+### 六、`src/ragAgent.js`：多步检索编排
+
+`runAgentRetrieval({ query, options, deps })`，纯编排、不碰网络（改写 / 检索 / 重排全部注入）：
+
+1. **改写**：`deps.rewrite({reason:'initial'})` 拆出 2~3 个互补检索式；失败就用原问题（绝不因此不检索）。
+2. **并行检索**：每个检索式跑本地（BM25+向量）与所有启用的连接器；单条失败写进 `warnings`。
+3. **融合**：多检索式与多轮结果各算一趟 RRF，两轮都命中的块分数叠加；外部结果乘 `REMOTE_WEIGHT` 1.15
+   （用户主动接进来的系统，同排名下更值得先看）。
+4. **补检索**：证据条数 < `minEvidence` 且未到 `maxRounds`、未超预算，就让模型「换角度」再给检索式；
+   给不出新检索式就停下并说明。
+5. **重排**：模型按「是否直接回答问题」打 0~10 分；**重排后必须把 `score` 改写成按新名次的递减分**，
+   否则下游 `groupByDocument` 会按旧融合分排回去（v3.6.0 首版就是这个 bug，测试里专门锁住）。
+6. **收口**：同篇合并、每篇最多 `maxPerDoc` 块，输出带 `sourceType` / `sourceLabel` / `url` 的证据。
+
+所有边界值都钳制（轮数 1~4、文档数 1~12、预算 1~60s），依赖抛错只进 `warnings` 不炸流程。
+
+### 七、`server.js` 接线
+
+- 知识库重建时同步刷新块索引（`rebuildRagChunks()`），启动时加载 `knowledge-vectors.json` 并在空闲时
+  分批补向量（一次最多 6 批，避免一开机就把中转打满）。
+- `/api/chat`：`sseStart` 之后先跑 `ragRetrieve()`，每一步 `sseSend(res, { ragStep })`；随后推
+  `{ rag: { rounds, queries, warnings, ms, steps, evidence, vector, connectors } }` 与 `{ references }`，
+  再进模型流式回答。**agent 抛错时退回旧的 `searchEntries` 整篇检索**，保证对话不会因为检索挂了而失效。
+- 新增路由：`GET /api/rag/status`、`POST /api/rag/settings`、`POST /api/rag/test-embedding`、
+  `POST /api/rag/search`（可看一条问题实际召回什么）、`POST /api/rag/reindex`，
+  以及连接器 `GET/POST /api/rag/connectors`、`PUT/DELETE /api/rag/connectors/:id`、
+  `POST /api/rag/connectors/:id/test`（支持「测未保存的草稿」）。
+- `POST /api/settings` 通用入口也做归一化，并对连接器列表做 `mergeSecrets` —— 否则前端把带 `••••••`
+  的列表回存一次，所有业务系统的 Key 全被抹掉。
+
+### 八、前端
+
+- AI 助手顶栏新增「检索增强」按钮 → 弹窗三块：向量检索（开关 / 复用哪条模型配置 / 嵌入模型名 / 批量 /
+  测试嵌入 / 重建索引）、检索参数（轮数 / 每轮检索式 / 最少证据 / 文献数 / 重排 / 补检索）、
+  业务系统连接器列表（新增 / 编辑 / 测试 / 删除，编辑区含鉴权、字段映射、允许内网）。
+- 聊天里：回答上方一条可展开的**检索步骤条**（`2 轮检索 · 6 条证据 · 1.2s · 含向量召回`），展开看到
+  每步的检索式与命中条数、以及失败原因；引用 chip 上带 `本地` / 业务系统名徽标，外部结果点击直接开原文。
+- 样式全部走主题变量（`public/workbench-extras.css`），深色 / 护眼主题下一并生效。
+
+### 九、验证
+
+- 全量 `node --test` 通过（1191 / 1191），新增七组：`rag-chunks`（10）、`rag-search`（13）、
+  `embeddings`（14）、`connectors`（16）、`rag-agent`（13）、`rag-http`（7，含子测试）、`rag-wiring`（10）。
+- `rag-http` 起真实 Express 服务 + 本地 mock 模型（流式 / 非流式 / embeddings）与 mock 业务系统，跑通
+  「建连接器 → 校验 → 脱敏 → 占位符更新不丢 Key → 单条测试 → 检索 → 对话流式推步骤与引用 → 删除后不再参与」。
+- 浏览器端验证脚本写在 `.pdfsandbox/worlex-rag-verify/rag-ui-check.mjs`（点击弹窗 → 测试嵌入 → 建连接器 →
+  提问 → 检查步骤条与来源徽标）；本机 Chromium 受执行策略限制无法启动，本轮以 `rag-wiring` 静态接线断言
+  兜住「元素 id / 监听 / 样式类名」这类「点了没反应」的问题，界面建议手动点一遍确认观感。
+
+### 十、已知限制
+
+- 向量要额外调用 `/embeddings`：没有该接口的中转会明确报「没有 /embeddings 接口」并自动只用词法检索。
+- 改写与重排各多一次模型调用；不想付这个成本可以关掉「重排」、把轮数改成 1。
+- 连接器只做「检索」，不做写入 / 动作调用（避免误操作业务系统）。
+
 ## v3.5.0：顶刊追踪改走 RSS / Atom 订阅，多源并行 + 跨源判重 + 自动同步（2026-12-08）
 
 ### 需求

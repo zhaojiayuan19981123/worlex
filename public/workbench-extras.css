@@ -217,3 +217,66 @@
 @media (prefers-reduced-motion: reduce) {
   .ld-panel, .ld-mask, .ai-composer, .ai-ref-chip, .ld-item { transition: none !important; animation: none !important; }
 }
+
+/* ============================================================================
+   v3.6.0 Agent RAG：检索步骤（折叠条）、引用来源徽标、检索增强弹窗
+   - 步骤条跟在回答上方，默认收起，只留一行「2 轮检索 · 6 条证据 · 1.2s」；
+   - 引用 chip 上标来源（本地知识库 / 业务系统名），点击行为不变；
+   - 弹窗沿用 .ml-section 的分组节奏，只补容器与表单布局，颜色全部走主题变量。
+   ============================================================================ */
+.chat-rag { max-width: min(860px, 100%); margin: 0 auto 6px; padding-left: max(24px, calc((100% - 860px) / 2)); }
+.chat-rag > summary {
+  list-style: none; cursor: pointer; display: inline-flex; align-items: center; gap: 8px;
+  font-size: 11.5px; color: var(--text-3); padding: 3px 0; user-select: none;
+}
+.chat-rag > summary::-webkit-details-marker { display: none; }
+.chat-rag > summary:hover { color: var(--primary); }
+.chat-rag > summary:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; border-radius: var(--radius-sm); }
+.chat-rag[open] > summary { margin-bottom: 6px; }
+.chat-rag-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--primary); flex-shrink: 0; }
+.chat-rag-panel {
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface);
+  padding: 9px 12px; display: flex; flex-direction: column; gap: 4px;
+}
+.chat-rag-step { display: flex; gap: 8px; font-size: 11.5px; line-height: 1.6; color: var(--text-2); }
+.chat-rag-step b { color: var(--text-3); font-weight: 600; min-width: 58px; flex-shrink: 0; }
+.chat-rag-step em { font-style: normal; color: var(--text-3); margin-left: auto; }
+.chat-rag-warn { font-size: 11.5px; color: var(--red); line-height: 1.6; }
+.ai-ref-src {
+  font-size: 10.5px; color: var(--text-3); border: 1px solid var(--border);
+  border-radius: 4px; padding: 0 4px; flex-shrink: 0;
+}
+.ai-ref-chip.ext { text-decoration: none; }
+
+.rag-status {
+  display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center;
+  padding: 10px 12px; margin-bottom: 14px; border: 1px solid var(--border);
+  border-radius: var(--radius-sm); background: var(--surface); font-size: 12px; color: var(--text-2);
+}
+.rag-status b { color: var(--text); font-weight: 650; }
+.rag-status .rag-bad { color: var(--red); }
+.rag-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin: 10px 0; }
+.rag-row { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; color: var(--text-2); margin: 7px 0; line-height: 1.6; }
+.rag-row input[type="checkbox"] { margin-top: 3px; flex-shrink: 0; }
+.rag-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.rag-hint { font-size: 11.5px; color: var(--text-3); line-height: 1.65; margin: 0; }
+.rag-conn-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.rag-conn-item {
+  display: flex; align-items: center; gap: 10px; padding: 9px 11px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface);
+  font-size: 12.5px; min-width: 0;
+}
+.rag-conn-item.off { opacity: .62; }
+.rag-conn-main { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.rag-conn-name { font-weight: 600; color: var(--text); }
+.rag-conn-url { color: var(--text-3); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rag-conn-ops { margin-left: auto; display: flex; gap: 6px; flex-shrink: 0; }
+.rag-conn-editor { border: 1px dashed var(--border); border-radius: var(--radius-sm); padding: 12px; margin-top: 10px; background: var(--surface); }
+.rag-empty { font-size: 12px; color: var(--text-3); padding: 6px 0; }
+.rag-probe { font-size: 11.5px; line-height: 1.6; }
+.rag-probe.ok { color: var(--text-2); }
+.rag-probe.bad { color: var(--red); }
+@media (max-width: 900px) {
+  .chat-rag { padding-left: 18px; padding-right: 18px; }
+  .rag-grid { grid-template-columns: 1fr; }
+}

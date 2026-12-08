@@ -462,6 +462,15 @@ export function getSettings() {
     onboardingVersion: 0,
     // 用户调节的表格列宽 { 列key: 像素 }（持久化到数据目录，跨启动保留）
     colWidths: {},
+    // v3.6.0 Agent RAG：检索增强配置。
+    // embedding 复用已配置的模型（OpenAI 兼容 /embeddings），拿不到向量就自动退化为纯词法检索；
+    // agent 控制「几轮检索 / 每轮几个检索式 / 是否让模型重排」。
+    rag: {
+      embedding: { enabled: false, profileId: '', model: '', batchSize: 16, maxChars: 4000, timeoutSeconds: 60, cacheLimit: 60000 },
+      agent: { maxRounds: 2, queriesPerRound: 3, localTopK: 40, remoteLimit: 5, maxDocs: 6, maxPerDoc: 2, minEvidence: 3, minTopScore: 0, rerank: true, expand: true, budgetMs: 12000 },
+    },
+    // 业务系统连接器（通用 REST 检索）。token 明文只存在本地 settings.json，不出现在任何接口返回里
+    ragConnectors: [],
   });
   // 老版本的 settings.json 里没有 modelProfiles。这里做一次就地迁移，
   // 迁移结果只返回给调用方，落盘交给 saveSettings（避免读接口产生副作用）。

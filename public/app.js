@@ -15011,8 +15011,47 @@
   /** v2.1.0：回答下方列出可点击的参考文献，点一下直接打开阅读器 */
   function chatRefsHtml(refs) {
     if (!Array.isArray(refs) || !refs.length) return '';
-    const chips = refs.map((r, i) => `<button type="button" class="ai-ref-chip" data-chat-ref="${esc(r?.id || '')}" title="点击阅读这篇文献"><b>[${i + 1}]</b><span>${esc(r?.title || r?.titleZh || '未命名')}${r?.titleZh && r.titleZh !== r.title ? ' · ' + esc(r.titleZh) : ''}</span></button>`).join('');
-    return `<div class="ai-refs"><div class="ai-refs-head">参考文献</div><div class="ai-refs-list">${chips}</div></div>`;
+    const chips = refs.map((r, i) => {
+      // v3.6.0：引用可能来自本地知识库，也可能来自业务系统连接器 —— 标出来源，
+      // 外部结果直接给原文链接；本地结果点击仍是「打开这篇文献」。
+      const ext = r?.sourceType === 'connector' && r?.url;
+      const src = r?.sourceLabel && r.sourceLabel !== '本地知识库'
+        ? `<i class="ai-ref-src">${esc(r.sourceLabel)}</i>`
+        : '<i class="ai-ref-src">本地</i>';
+      const label = `${esc(r?.title || r?.titleZh || '未命名')}${r?.titleZh && r.titleZh !== r.title ? ' · ' + esc(r.titleZh) : ''}${r?.heading ? ` · ${esc(r.heading)}` : ''}`;
+      const attrs = ext
+        ? `href="${esc(r.url)}" target="_blank" rel="noopener"`
+        : `type="button" data-chat-ref="${esc(r?.id || '')}"`;
+      const tag = ext ? 'a' : 'button';
+      return `<${tag} class="ai-ref-chip${ext ? ' ext' : ''}" ${attrs} title="${ext ? esc(r.url) : '点击阅读这篇文献'}"><b>[${i + 1}]</b>${src}<span>${label}</span></${tag}>`;
+    }).join('');
+    return `<div class="ai-refs"><div class="ai-refs-head">参考文献（[编号] 与回答中的引用对应）</div><div class="ai-refs-list">${chips}</div></div>`;
+  }
+
+  /** 检索步骤条：默认收起，展开能看到「改了哪些检索式 / 每条命中几条 / 哪个业务系统挂了」 */
+  function chatRagHtml(m) {
+    const meta = m?.rag;
+    if (!meta) return '';
+    const steps = Array.isArray(meta.steps) ? meta.steps : [];
+    const warnings = Array.isArray(meta.warnings) ? meta.warnings.filter(Boolean) : [];
+    const head = [
+      meta.rounds ? `${meta.rounds} 轮检索` : '检索',
+      `${Number(meta.evidence) || 0} 条证据`,
+      meta.ms ? `${(meta.ms / 1000).toFixed(1)}s` : '',
+      meta.vector ? '含向量召回' : '词法召回',
+      warnings.length ? `${warnings.length} 条提示` : '',
+    ].filter(Boolean).join(' · ');
+    const rows = steps.map((s) => `<div class="chat-rag-step"><b>${esc(ragPhaseLabel(s.phase))}</b><span>${esc(s.detail || s.label || '')}</span>${s.count != null ? `<em>${s.count} 条</em>` : ''}</div>`).join('');
+    const warnRows = warnings.map((w) => `<div class="chat-rag-warn">· ${esc(w)}</div>`).join('');
+    return `<details class="chat-rag"><summary><span class="chat-rag-dot"></span>${esc(head)}</summary>`
+      + `<div class="chat-rag-panel">${rows || '<div class="chat-rag-step">没有记录到步骤</div>'}${warnRows}</div></details>`;
+  }
+
+  function ragPhaseLabel(phase) {
+    return ({
+      rewrite: '改写问题', local: '本地检索', remote: '业务系统', fuse: '融合排序',
+      expand: '补检索', rerank: '重排', done: '完成',
+    })[String(phase || '')] || String(phase || '检索');
   }
 
   function renderChatMsgs() {
@@ -15033,7 +15072,7 @@
       const bubble = `<div class="chat-bubble ${m.role === 'user' ? 'user' : 'assistant'}${m.error ? ' error' : ''}">${m.role === 'user'
         ? esc(m.content).replace(/\n/g, '<br />')
         : `${prThinkHtml(m, { streaming: !!m.pending })}<div class="md md-render">${m.content ? chatMd(m.content) : ''}${m.pending ? '<span class="chat-cursor"></span>' : ''}</div>${(m.content && !m.pending) ? `<div class="chat-bubble-actions"><button class="pr-msg-act" data-chat-to-note="${index}" title="把这段回答导入 Markdown 笔记">${ico('download')}导入笔记</button></div>` : ''}${m.error ? `<button class="btn btn-sm md-retry" data-chat-retry="${index}">重试回答</button>` : ''}`}</div>`;
-      return bubble + (m.role === 'assistant' && !m.pending ? chatRefsHtml(m.references) : '');
+      return (m.role === 'assistant' ? chatRagHtml(m) : '') + bubble + (m.role === 'assistant' && !m.pending ? chatRefsHtml(m.references) : '');
     }).join('');
     box.scrollTop = box.scrollHeight;
   }
@@ -15060,6 +15099,15 @@
       onEvent(event) {
         if (event.error) errMsg = event.error;
         if (event.compressed) compressed = true;
+        // v3.6.0 agent 检索：每一步实时刷新（「正在做哪一步」看得见），
+        // 结束时再来一帧汇总（轮数 / 检索式 / 警告 / 向量是否参与）
+        if (event.ragStep) {
+          holder.rag = holder.rag || { steps: [], warnings: [], evidence: 0, rounds: 0 };
+          holder.rag.steps.push(event.ragStep);
+          const now = performance.now();
+          if (now - lastPaint > 90) { lastPaint = now; renderChatMsgs(); }
+        }
+        if (event.rag) holder.rag = { ...(holder.rag || {}), ...event.rag };
         if (event.references) holder.references = Array.isArray(event.references) ? event.references : [];
         // 思考过程：和正文分开收，渲染成折叠块（与阅读器里的 AI 助读同一套样式）
         if (event.reasoning) {
@@ -15095,6 +15143,324 @@
       toast('早期对话已自动压缩为摘要', 'success');
     }
     loadConversations();
+  }
+
+  // ============ 检索增强（Agent RAG） ============
+  // 一个弹窗管三件事：向量检索（可选）、检索参数、业务系统连接器。
+  // 设计取舍：连接器的 token 只在本机保存、接口返回脱敏；前端编辑时把 •••••• 原样提交，
+  // 由后端 mergeSecrets 换回真值 —— 否则用户改个名字就把 Key 存没了（v3.5.0 的 RSS 就踩过类似坑）。
+  let ragView = { status: null, connectors: [], editing: null, busy: false };
+
+  function ragShow(on) {
+    const m = $('ragModal');
+    if (!m) return;
+    m.classList.toggle('hidden', !on);
+  }
+
+  async function openRagModal() {
+    ragShow(true);
+    await refreshRagView();
+  }
+
+  async function refreshRagView() {
+    try {
+      const [status, conns] = await Promise.all([
+        api('/api/rag/status'),
+        api('/api/rag/connectors'),
+      ]);
+      ragView.status = status;
+      ragView.connectors = Array.isArray(conns.connectors) ? conns.connectors : [];
+      renderRagView();
+    } catch (e) {
+      $('ragStatus').innerHTML = `<span class="rag-bad">读取检索状态失败：${esc(e.message)}</span>`;
+    }
+  }
+
+  function renderRagView() {
+    const s = ragView.status || {};
+    const emb = s.embedding || {};
+    const agent = s.agent || {};
+    const vecText = s.vectors
+      ? `<span>向量覆盖 <b>${s.vectors}</b>/<b>${s.chunks}</b> 块（${s.vectorCoverage}%，${s.vectorDim || '?'} 维）</span>`
+      : `<span>向量覆盖 <b>0</b>/${s.chunks || 0} 块</span>`;
+    $('ragStatus').innerHTML = [
+      `<span>知识库 <b>${s.documents || 0}</b> 篇 · <b>${s.chunks || 0}</b> 块</span>`,
+      vecText,
+      `<span>连接器 <b>${s.connectorCount || 0}</b> 个</span>`,
+      s.embeddingModel ? `<span>嵌入模型 <b>${esc(s.embeddingModel)}</b></span>` : '',
+      s.vectorError ? `<span class="rag-bad">${esc(s.vectorError)}</span>` : '',
+    ].filter(Boolean).join('');
+
+    // 模型配置下拉：空选项 = 跟随当前激活模型
+    const opts = ['<option value="">跟随当前激活模型</option>']
+      .concat(profiles.map((p) => `<option value="${esc(p.id)}">${esc(p.label || p.model || p.id)}</option>`));
+    $('ragEmbedProfile').innerHTML = opts.join('');
+    $('ragEmbedProfile').value = emb.profileId || '';
+    $('ragEmbedEnabled').checked = !!emb.enabled;
+    $('ragEmbedModel').value = emb.model || '';
+    $('ragEmbedBatch').value = emb.batchSize || 16;
+    $('ragEmbedHint').textContent = s.vectorBusy
+      ? `正在补向量…（已算 ${s.vectors || 0} 块）`
+      : (emb.enabled ? '' : '未启用时只做词法检索，语义改写（同义词、英文对照）召不回来');
+    $('ragRounds').value = agent.maxRounds ?? 2;
+    $('ragQueries').value = agent.queriesPerRound ?? 3;
+    $('ragMinEvidence').value = agent.minEvidence ?? 3;
+    $('ragMaxDocs').value = agent.maxDocs ?? 6;
+    $('ragRerank').checked = agent.rerank !== false;
+    $('ragExpand').checked = agent.expand !== false;
+    renderRagConnList();
+  }
+
+  function renderRagConnList() {
+    const list = ragView.connectors || [];
+    $('ragConnCount').textContent = String(list.length);
+    if (!list.length) {
+      $('ragConnList').innerHTML = '<div class="rag-empty">还没有接入业务系统。填一个检索接口地址与字段映射即可。</div>';
+      return;
+    }
+    $('ragConnList').innerHTML = list.map((c) => `
+      <div class="rag-conn-item${c.enabled ? '' : ' off'}" data-rag-conn="${esc(c.id)}">
+        <div class="rag-conn-main">
+          <span class="rag-conn-name">${esc(c.name)}${c.auth?.hasToken ? ' · 已配 Key' : ''}</span>
+          <span class="rag-conn-url">${esc(c.method)} ${esc(c.baseURL)}${esc(c.path || '')}</span>
+        </div>
+        <div class="rag-conn-ops">
+          <button class="btn btn-sm" type="button" data-rag-act="test" data-id="${esc(c.id)}">测试</button>
+          <button class="btn btn-sm" type="button" data-rag-act="edit" data-id="${esc(c.id)}">编辑</button>
+          <button class="btn btn-sm" type="button" data-rag-act="del" data-id="${esc(c.id)}">删除</button>
+        </div>
+      </div>`).join('');
+  }
+
+  function readRagAgentForm() {
+    return {
+      embedding: {
+        enabled: $('ragEmbedEnabled').checked,
+        profileId: $('ragEmbedProfile').value,
+        model: $('ragEmbedModel').value.trim(),
+        batchSize: Number($('ragEmbedBatch').value) || 16,
+      },
+      agent: {
+        maxRounds: Number($('ragRounds').value) || 2,
+        queriesPerRound: Number($('ragQueries').value) || 3,
+        minEvidence: Number($('ragMinEvidence').value) || 0,
+        maxDocs: Number($('ragMaxDocs').value) || 6,
+        rerank: $('ragRerank').checked,
+        expand: $('ragExpand').checked,
+      },
+    };
+  }
+
+  async function saveRagForm() {
+    if (ragView.busy) return;
+    ragView.busy = true;
+    try {
+      const payload = readRagAgentForm();
+      await api('/api/rag/settings', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+      });
+      toast(payload.embedding.enabled ? '检索设置已保存，正在补算向量…' : '检索设置已保存（词法检索）', 'success');
+      await refreshRagView();
+    } catch (e) {
+      toast(e.message, 'error');
+    } finally {
+      ragView.busy = false;
+    }
+  }
+
+  async function ragTestEmbed() {
+    const btn = $('btnRagTestEmbed');
+    const hint = $('ragEmbedHint');
+    btn.disabled = true;
+    hint.textContent = '正在调用嵌入接口…';
+    try {
+      const payload = readRagAgentForm().embedding;
+      const r = await api('/api/rag/test-embedding', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+      });
+      hint.textContent = r.ok
+        ? `嵌入可用：${r.model} · 维度 ${r.dim} · ${r.ms} ms`
+        : `嵌入不可用：${r.error}`;
+      hint.className = `rag-hint${r.ok ? '' : ' rag-bad'}`;
+    } catch (e) {
+      hint.textContent = e.message;
+      hint.className = 'rag-hint rag-bad';
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function ragReindexNow() {
+    const btn = $('btnRagReindex');
+    btn.disabled = true;
+    try {
+      const r = await api('/api/rag/reindex', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ vectorize: $('ragEmbedEnabled').checked }),
+      });
+      toast(`分块索引已重建：${r.status?.chunks || 0} 块`, 'success');
+      await refreshRagView();
+    } catch (e) {
+      toast(e.message, 'error');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function ragConnField(label, id, value, placeholder = '', type = 'text') {
+    return `<label class="field"><span>${label}</span><input class="tb-input w100" id="${id}" type="${type}" value="${esc(value || '')}" placeholder="${esc(placeholder)}" spellcheck="false" /></label>`;
+  }
+
+  function openRagConnEditor(conn) {
+    const c = conn || {
+      name: '', baseURL: '', method: 'GET', path: '/api/search?q={{query}}&size={{limit}}',
+      auth: { mode: 'none', token: '', headerName: 'Authorization', paramName: 'token', username: '' },
+      fieldMap: { list: '', title: 'title', snippet: 'summary', url: 'url' },
+      timeoutMs: 12000, maxResults: 5, allowPrivate: false, enabled: true,
+    };
+    ragView.editing = c;
+    const box = $('ragConnEditor');
+    box.classList.remove('hidden');
+    box.innerHTML = `
+      <div class="rag-grid">
+        ${ragConnField('名称', 'rgName', c.name, '例如：校内成果库')}
+        ${ragConnField('Base URL', 'rgBase', c.baseURL, 'https://research.example.edu')}
+        ${ragConnField('检索路径（可用 {{query}} / {{limit}}）', 'rgPath', c.path, '/api/search?q={{query}}')}
+        <label class="field"><span>请求方法</span><select class="tb-select w100" id="rgMethod">
+          <option value="GET"${c.method === 'GET' ? ' selected' : ''}>GET</option>
+          <option value="POST"${c.method === 'POST' ? ' selected' : ''}>POST</option>
+        </select></label>
+        <label class="field"><span>鉴权方式</span><select class="tb-select w100" id="rgAuthMode">
+          ${['none', 'bearer', 'header', 'basic', 'query'].map((m) => `<option value="${m}"${c.auth?.mode === m ? ' selected' : ''}>${({ none: '不需要', bearer: 'Bearer Token', header: '自定义请求头', basic: 'Basic 用户名+密码', query: 'URL 参数' })[m]}</option>`).join('')}
+        </select></label>
+        ${ragConnField('Token / 密码', 'rgToken', c.auth?.token, '只存在本机，接口返回脱敏')}
+        ${ragConnField('自定义请求头名 / URL 参数名', 'rgAuthName', c.auth?.mode === 'query' ? c.auth?.paramName : c.auth?.headerName, 'Authorization / token')}
+        ${ragConnField('结果数组路径（留空自动探测）', 'rgList', c.fieldMap?.list, 'data.items')}
+        ${ragConnField('标题字段', 'rgTitle', c.fieldMap?.title, 'title')}
+        ${ragConnField('摘要字段', 'rgSnippet', c.fieldMap?.snippet, 'summary')}
+        ${ragConnField('链接字段', 'rgUrl', c.fieldMap?.url, 'url')}
+        ${ragConnField('超时（毫秒）', 'rgTimeout', String(c.timeoutMs || 12000), '', 'number')}
+        ${ragConnField('每次取几条', 'rgMax', String(c.maxResults || 5), '', 'number')}
+      </div>
+      <label class="rag-row"><input type="checkbox" id="rgPrivate"${c.allowPrivate ? ' checked' : ''} /> 允许内网 / 本机地址（校内系统常是 192.168.x.x）</label>
+      <label class="rag-row"><input type="checkbox" id="rgEnabled"${c.enabled !== false ? ' checked' : ''} /> 启用这个连接器</label>
+      <div class="rag-actions">
+        <button class="btn btn-primary btn-sm" type="button" data-rag-act="saveConn">保存</button>
+        <button class="btn btn-sm" type="button" data-rag-act="testDraft">测试这个配置</button>
+        <button class="btn btn-sm" type="button" data-rag-act="cancelConn">取消</button>
+        <span class="rag-hint" id="rgProbe"></span>
+      </div>`;
+    box.scrollIntoView({ block: 'nearest' });
+  }
+
+  function readRagConnForm() {
+    const c = ragView.editing || {};
+    const mode = $('rgAuthMode').value;
+    const nameField = $('rgAuthName').value.trim();
+    return {
+      ...c,
+      name: $('rgName').value.trim(),
+      baseURL: $('rgBase').value.trim(),
+      path: $('rgPath').value.trim(),
+      method: $('rgMethod').value,
+      auth: {
+        mode,
+        token: $('rgToken').value.trim(),
+        headerName: mode === 'header' ? (nameField || 'Authorization') : 'Authorization',
+        paramName: mode === 'query' ? (nameField || 'token') : 'token',
+        username: c.auth?.username || '',
+      },
+      fieldMap: {
+        list: $('rgList').value.trim(),
+        title: $('rgTitle').value.trim() || 'title',
+        snippet: $('rgSnippet').value.trim() || 'summary',
+        url: $('rgUrl').value.trim() || 'url',
+        id: c.fieldMap?.id || 'id',
+        date: c.fieldMap?.date || 'date',
+        authors: c.fieldMap?.authors || 'authors',
+      },
+      timeoutMs: Number($('rgTimeout').value) || 12000,
+      maxResults: Number($('rgMax').value) || 5,
+      allowPrivate: $('rgPrivate').checked,
+      enabled: $('rgEnabled').checked,
+    };
+  }
+
+  async function saveRagConn() {
+    const draft = readRagConnForm();
+    try {
+      if (draft.id) {
+        await api(`/api/rag/connectors/${encodeURIComponent(draft.id)}`, {
+          method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draft),
+        });
+      } else {
+        await api('/api/rag/connectors', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draft),
+        });
+      }
+      toast('连接器已保存', 'success');
+      $('ragConnEditor').classList.add('hidden');
+      ragView.editing = null;
+      await refreshRagView();
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  }
+
+  async function testRagConn(id) {
+    const probe = $('rgProbe');
+    // 用一句和学术库相关的话试探：业务系统如果是空库，也能看出「连通但没结果」
+    const query = '数字鸿沟';
+    try {
+      const body = id ? { query } : { query, connector: readRagConnForm() };
+      const r = await api(`/api/rag/connectors/${encodeURIComponent(id || 'draft')}/test`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      const text = r.ok
+        ? `连通：${r.ms} ms · 原始 ${r.rawListLength} 条 · 解析出 ${r.parsed} 条${r.items?.[0] ? ` · 首条「${r.items[0].title}」` : ''}`
+        : `失败：${r.error}${r.detail ? ' · ' + String(r.detail).slice(0, 120) : ''}`;
+      if (probe) { probe.textContent = text; probe.className = `rag-hint rag-probe ${r.ok ? 'ok' : 'bad'}`; }
+      else toast(text, r.ok ? 'success' : 'error');
+      if (r.ok) await refreshRagView();
+    } catch (e) {
+      if (probe) { probe.textContent = e.message; probe.className = 'rag-hint rag-probe bad'; }
+      else toast(e.message, 'error');
+    }
+  }
+
+  async function deleteRagConn(id) {
+    const target = (ragView.connectors || []).find((c) => c.id === id);
+    if (!confirm(`删除连接器「${target?.name || id}」？删除后它不再参与检索。`)) return;
+    try {
+      await api(`/api/rag/connectors/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      toast('已删除', 'success');
+      await refreshRagView();
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  }
+
+  function bindRag() {
+    $('btnRagSettings')?.addEventListener('click', openRagModal);
+    $('btnRagClose')?.addEventListener('click', () => ragShow(false));
+    $('btnRagCancel')?.addEventListener('click', () => ragShow(false));
+    $('btnRagSave')?.addEventListener('click', saveRagForm);
+    $('btnRagTestEmbed')?.addEventListener('click', ragTestEmbed);
+    $('btnRagReindex')?.addEventListener('click', ragReindexNow);
+    $('btnRagConnNew')?.addEventListener('click', () => openRagConnEditor(null));
+    $('ragModal')?.addEventListener('click', (e) => {
+      if (e.target.classList?.contains('modal-mask')) return ragShow(false);
+      const btn = e.target.closest('[data-rag-act]');
+      if (!btn) return;
+      const act = btn.dataset.ragAct;
+      const id = btn.dataset.id || '';
+      if (act === 'edit') openRagConnEditor((ragView.connectors || []).find((c) => c.id === id) || null);
+      else if (act === 'test') testRagConn(id);
+      else if (act === 'del') deleteRagConn(id);
+      else if (act === 'saveConn') saveRagConn();
+      else if (act === 'testDraft') testRagConn('');
+      else if (act === 'cancelConn') { $('ragConnEditor').classList.add('hidden'); ragView.editing = null; }
+    });
   }
 
   // ============ 邮箱（多账户 IMAP / SMTP） ============
@@ -17102,6 +17468,7 @@ a { color: #176b87; }
     bindUpdater();
     bindWorkbench();
     bindTopJournals();
+    bindRag();
     bindPdfReader();
     bindIdeas();
     bindMarkdownNotes();

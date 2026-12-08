@@ -736,7 +736,8 @@
           </aside>
           <div class="chat-main">
             <div class="ai-topbar">
-              <span class="ai-topbar-title">AI 助手<span class="ai-topbar-sub">基于本地知识库回答，附参考文献</span></span>
+              <span class="ai-topbar-title">AI 助手<span class="ai-topbar-sub" id="aiTopbarSub">基于本地知识库回答，附参考文献</span></span>
+              <button class="ai-topbar-btn" id="btnRagSettings" type="button" title="检索增强：向量检索、多步检索、业务系统连接器">检索增强</button>
               <button class="ai-topbar-btn" id="btnChatHistory" type="button">历史会话</button>
               <button class="ai-topbar-btn" id="btnChatNewTop" type="button">新对话</button>
             </div>
@@ -819,6 +820,59 @@
     </div>
     <div id="drawerBody" class="drawer-body"></div>
   </aside>
+
+  <!-- v3.6.0 检索增强（Agent RAG）：向量检索、检索参数、业务系统连接器 -->
+  <div id="ragModal" class="modal hidden">
+    <div class="modal-mask"></div>
+    <div class="modal-dialog" style="width:760px">
+      <div class="modal-head">
+        <h3>检索增强（Agent RAG）</h3>
+        <button class="modal-close" id="btnRagClose" aria-label="关闭"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </div>
+      <div class="modal-body">
+        <div id="ragStatus" class="rag-status"></div>
+
+        <div class="ml-section">
+          <div class="ml-head"><span class="ml-title">向量检索（可选）</span></div>
+          <label class="rag-row"><input type="checkbox" id="ragEmbedEnabled" /> 启用向量检索（复用已配置的嵌入接口；调用失败自动退回词法检索）</label>
+          <div class="rag-grid">
+            <label class="field"><span>复用哪条模型配置</span><select id="ragEmbedProfile" class="tb-select w100"></select></label>
+            <label class="field"><span>嵌入模型名（留空 = 该配置的模型）</span><input id="ragEmbedModel" class="tb-input w100" spellcheck="false" placeholder="bge-m3 / text-embedding-3-small" /></label>
+            <label class="field"><span>每批条数</span><input id="ragEmbedBatch" class="tb-input" type="number" min="1" max="64" /></label>
+          </div>
+          <div class="rag-actions">
+            <button class="btn btn-sm" id="btnRagTestEmbed" type="button">测试嵌入</button>
+            <button class="btn btn-sm" id="btnRagReindex" type="button">重建分块索引</button>
+            <span class="rag-hint" id="ragEmbedHint"></span>
+          </div>
+        </div>
+
+        <div class="ml-section">
+          <div class="ml-head"><span class="ml-title">检索参数</span></div>
+          <div class="rag-grid">
+            <label class="field"><span>最多检索轮数</span><input id="ragRounds" class="tb-input" type="number" min="1" max="4" /></label>
+            <label class="field"><span>每轮检索式个数</span><input id="ragQueries" class="tb-input" type="number" min="1" max="6" /></label>
+            <label class="field"><span>最少证据条数</span><input id="ragMinEvidence" class="tb-input" type="number" min="0" max="20" /></label>
+            <label class="field"><span>交给模型的文献数</span><input id="ragMaxDocs" class="tb-input" type="number" min="1" max="12" /></label>
+          </div>
+          <label class="rag-row"><input type="checkbox" id="ragRerank" /> 用模型对候选证据重排（更准，但每问多一次模型调用）</label>
+          <label class="rag-row"><input type="checkbox" id="ragExpand" /> 证据不足时自动换角度补检索一轮</label>
+        </div>
+
+        <div class="ml-section">
+          <div class="ml-head"><span class="ml-title">业务系统连接器 <b id="ragConnCount">0</b>/20</span></div>
+          <p class="rag-hint">按「检索接口 + 字段映射」接入任意 HTTP 检索服务；Token 只存在本机，接口返回一律脱敏。</p>
+          <div id="ragConnList" class="rag-conn-list"></div>
+          <div id="ragConnEditor" class="rag-conn-editor hidden"></div>
+          <div class="rag-actions"><button class="btn btn-sm" id="btnRagConnNew" type="button">＋ 新增连接器</button></div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-primary" id="btnRagSave" type="button">保存检索设置</button>
+        <button class="btn" id="btnRagCancel" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
 
   <!-- 分类新建/重命名弹窗 -->
   <div id="colModal" class="modal hidden">
