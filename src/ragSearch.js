@@ -236,16 +236,19 @@ export function buildEvidenceBlock(hits, options = {}) {
   return body ? `${body}\n\n${instruction}` : instruction;
 }
 
-/** 前端引用卡片用的精简结构（不把全文块回传给浏览器） */
+/**
+ * 前端引用卡片用的精简结构（不把全文块回传给浏览器）。
+ *
+ * ★ 编号等于命中顺序，**不做去重**：证据块里的 [1][2][3] 与这里的一一对齐。
+ *   早先在引用这边按「文献 + 章节」去重，结果同一篇文献的两个无标题块会被合并，
+ *   于是证据块里出现 [3]、参考文献却只到 [2]，用户按编号点过去就对不上。
+ *   同一篇的不同章节本来就该各占一条（chip 上标了位置）。
+ */
 export function citationsFromHits(hits, options = {}) {
-  const max = Math.max(1, Math.floor(num(options.max, 12)));
+  const max = Math.max(1, Math.floor(num(options.max, 24)));
   const out = [];
-  const seen = new Set();
   for (const h of Array.isArray(hits) ? hits : []) {
     const docId = str(h?.docId || h?.chunk?.docId) || `ext:${str(h?.id)}`;
-    const key = `${docId}|${str(h?.heading || h?.chunk?.heading)}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
     out.push({
       index: out.length + 1,
       id: docId,

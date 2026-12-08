@@ -134,16 +134,17 @@ test('证据块：空输入也给引用要求，不返回 undefined', () => {
   assert.match(block, /引用时写/);
 });
 
-test('引用结构：按「文献 + 章节」去重，编号与证据块一致', () => {
+test('引用结构：编号与证据块逐条对齐（同篇不同块各占一条，不做去重）', () => {
   const hits = [
     { docId: 'A', title: 'T1', heading: '方法', text: 'x'.repeat(300) },
-    { docId: 'A', title: 'T1', heading: '方法', text: '重复块' },
+    { docId: 'A', title: 'T1', heading: '结果', text: '另一块' },
     { docId: 'B', title: 'T2', heading: '', sourceLabel: '校内成果库', sourceType: 'connector', url: 'https://x.cn' },
   ];
   const cites = citationsFromHits(hits);
-  assert.equal(cites.length, 2);
-  assert.equal(cites[0].index, 1);
-  assert.equal(cites[1].sourceType, 'connector');
+  assert.equal(cites.length, hits.length, '一条证据对应一条引用，编号不会错位');
+  assert.deepEqual(cites.map((c) => c.index), [1, 2, 3]);
+  assert.equal(cites[2].sourceType, 'connector');
+  assert.equal(cites[1].heading, '结果');
   assert.ok(cites[0].snippet.length <= 180);
 });
 
